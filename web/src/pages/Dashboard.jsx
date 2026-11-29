@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import DashboardBackground from '../components/DashboardBackground';
 import { cerrarSesion } from '../utils/auth';
+import { apiFetch } from '../utils/api';
 
 export default function Dashboard() {
   const [guilds, setGuilds] = useState([]);
@@ -11,24 +12,22 @@ export default function Dashboard() {
   const navigate = useNavigate();
 
   useEffect(() => {
-    const token = localStorage.getItem('pibot_token');
-    if (!token) {
+    if (!localStorage.getItem('pibot_token')) {
       navigate('/404', { replace: true });
       return;
     }
 
-    fetch(`${import.meta.env.VITE_API_BASE_URL}/api/my-guilds`, {
-      headers: { Authorization: `Bearer ${token}` }
-    })
+    apiFetch('/api/my-guilds')
       .then(res => {
         if (res.status === 401) {
           cerrarSesion();
           navigate('/404', { replace: true });
           return null;
         }
+        if (!res.ok) throw new Error('Respuesta no válida');
         return res.json();
       })
-      .then(data => { if (data) setGuilds(data.guilds); })
+      .then(data => { if (data) setGuilds(data.guilds ?? []); })
       .catch(() => setError('No se pudo cargar tus servidores.'))
       .finally(() => setLoading(false));
   }, []);

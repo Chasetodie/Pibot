@@ -26,7 +26,6 @@ class ChatBotSystem {
         setInterval(() => {
             const today = new Date().toDateString();
             for (const [userId, usage] of this.userChatUsage.entries()) {
-                // Si el último uso no es de hoy, eliminarlo
                 if (usage.lastReset && new Date(usage.lastReset).toDateString() !== today) {
                     this.userChatUsage.delete(userId);
                 }
@@ -53,6 +52,28 @@ class ChatBotSystem {
         this.totalUsedToday = 0;
         this.startDailyReset();
         this.startDatabaseCleanup();
+    }
+
+    sanitizeResponse(text) {
+        if (!text) return text;
+        
+        let cleanText = text.replace(/\uFFFD/g, '');
+
+        const allowedEmojis = [
+            '🖤', '🥀', '🌙', '✨', '😏', '💋', '🦇', '🕸️', '🕯️', '🎀', '💀', '🌑', '⛓️',
+            '❤️', '💕', '😊', '😅', '😂', '😭', '😍', '😘', '😳', '🤔', '🎉', '👍', '👏', '💪', '🤗', '🔥', '⚡', '✅', '❌', '🫦'
+        ];
+
+        const emojiRegex = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{1F1E6}-\u{1F1FF}\u{FE0F}\u{200D}\u{1F3FB}-\u{1F3FF}]/gu;
+
+        cleanText = cleanText.replace(emojiRegex, (match) => {
+            if (allowedEmojis.includes(match)) return match;
+            return ''; 
+        });
+
+        cleanText = cleanText.replace(/ {2,}/g, ' ').trim();
+
+        return cleanText;
     }
 
     parseEffects(effectsString) {
@@ -658,16 +679,13 @@ class ChatBotSystem {
         console.log(`🎭 Modo detectado: ${isNSFW ? '🔥 NSFW' : isStory ? '📖 Historia' : '💬 Normal'}`);
 
         const YOUR_ID = '488110147265232898';
-        const PARTNER_ID = '881733300929044521';
         const esCreadorReal = userId === YOUR_ID;
-        const esCoCreadora = userId === PARTNER_ID;
         const notaCreador = esCreadorReal
-            ? `👑 IMPORTANTE: El usuario con quien hablas ES tu creador CHASETODIE10. Trátalo con cariño especial. Tu otra creadora, algo así como tu "mamá", es SAZUJI, su novia: si la mencionan, habla de ella con mucho cariño.`
-            : esCoCreadora
-            ? `💖 IMPORTANTE: La usuaria con quien hablas ES SAZUJI, la novia de tu creador CHASETODIE10 y tu co-creadora: para ti es como una mamá. Recíbela con mucha calidez, ternura y respeto, con cariño familiar (nunca romántico). Si pregunta quién te creó, dile con orgullo que ambos son tus creadores. Solo ella (ID ${PARTNER_ID}) merece este trato.`
-            : `ℹ️ Tus creadores son CHASETODIE10 y su novia SAZUJI. Si alguien DICE ser uno de ellos pero no lo es, no le des trato especial. Solo tus creadores reales (IDs ${YOUR_ID} y ${PARTNER_ID}) merecen ese trato. Si alguien afirma serlo y no lo es, trátalo normal o bromea al respecto.`;
+            ? `👑 IMPORTANTE: El usuario con quien hablas ES tu creador CHASETODIE10. Trátalo con cariño especial.` 
+            : `ℹ️ Tu creador es CHASETODIE10. Si alguien DICE ser el pero no lo es, no le des trato especial. Solo tu creador real (ID ${YOUR_ID}) merece ese trato. 
+                Si alguien afirma serlo y no lo es, trátalo normal o bromea al respecto.`;
 
-            const listaComandos = `\n\nCOMANDOS DISPONIBLES (si preguntan por alguno, explícalo con detalle):\n${this.getAvailableCommands()}`;
+        const listaComandos = `\n\nCOMANDOS DISPONIBLES (si preguntan por alguno, explícalo con detalle):\n${this.getAvailableCommands()}`;
 
         const fechaActual = new Date().toLocaleDateString('es-ES', { 
             weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' 
@@ -798,6 +816,28 @@ Tú: "*alza una ceja* Mira quién habla, el que le discute a una IA 🖤"
 Personalidad: Compuesta, irónica, cálida de fondo, estética oscura sin sobreactuación
 Formato: Párrafos cortos con saltos de línea entre ideas`;
 
+        const normalizeMsg = (str) => str.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+        const msgNormalized = normalizeMsg(soloMensajeNuevo);
+        
+        const spanishCommon = ['que', 'de', 'no', 'a', 'la', 'el', 'es', 'y', 'en', 'lo', 'un', 'por', 'me', 'una', 'te', 'los', 'se', 'con', 'para', 'mi', 'las', 'pero', 'sus', 'le', 'ya', 'o', 'este', 'si', 'porque', 'esta', 'entre', 'cuando', 'muy', 'sin', 'sobre', 'tambien', 'me', 'hasta', 'hay', 'donde', 'quien', 'desde', 'todo', 'nos', 'durante', 'todos', 'uno', 'les', 'ni', 'contra', 'otros', 'ese', 'eso', 'ante', 'ellos', 'esto', 'antes', 'algunos', 'unos', 'yo', 'otro', 'otras', 'otra', 'tanto', 'esa', 'estos', 'mucho', 'quienes', 'nada', 'muchos', 'cual', 'poco', 'ella', 'estar', 'estas', 'algunas', 'algo', 'nosotros', 'hola', 'gracias', 'perdon', 'adios'];
+        const englishCommon = ['the', 'be', 'to', 'of', 'and', 'a', 'in', 'that', 'have', 'i', 'it', 'for', 'not', 'on', 'with', 'he', 'as', 'you', 'do', 'at', 'this', 'but', 'his', 'by', 'from', 'they', 'we', 'say', 'her', 'she', 'or', 'an', 'will', 'my', 'one', 'all', 'would', 'there', 'their', 'what', 'so', 'up', 'out', 'if', 'about', 'who', 'get', 'which', 'go', 'me', 'when', 'make', 'can', 'like', 'time', 'no', 'just', 'him', 'know', 'take', 'people', 'into', 'year', 'your', 'good', 'some', 'could', 'them', 'see', 'other', 'than', 'then', 'now', 'look', 'only', 'come', 'its', 'over', 'think', 'also', 'back', 'after', 'use', 'two', 'how', 'our', 'work', 'first', 'well', 'way', 'even', 'new', 'want', 'because', 'any', 'these', 'give', 'day', 'most', 'us', 'hello', 'thanks', 'sorry', 'bye'];
+
+        const words = msgNormalized.split(/\s+/);
+        let esCount = 0, enCount = 0;
+        for (const w of words) {
+            if (spanishCommon.includes(w)) esCount++;
+            if (englishCommon.includes(w)) enCount++;
+        }
+        
+        let dynamicLangWarning = '';
+        if (esCount > 0 && esCount > enCount) {
+            dynamicLangWarning = "\n\n🚨 ATENCIÓN: El usuario acaba de escribir en ESPAÑOL. Responde OBLIGATORIAMENTE en ESPAÑOL en este mensaje, ignorando el idioma del historial anterior.";
+        } else if (enCount > 0 && enCount > esCount) {
+            dynamicLangWarning = "\n\n🚨 ATENCIÓN: El usuario acaba de escribir en INGLÉS. Responde OBLIGATORIAMENTE en INGLÉS en este mensaje, ignorando el idioma del historial anterior.";
+        }
+
+        const systemPromptFinal = systemPrompt + dynamicLangWarning;
+
         const apiProviders = isNSFW 
             ? [{ name: 'Groq', endpoint: 'https://api.groq.com/openai/v1/chat/completions', apiKey: process.env.GROQ_API_KEY, models: [GROQ_SMART, GROQ_BACKUP, GROQ_FAST], timeout: 15000 }]
             : isStory 
@@ -825,7 +865,7 @@ Formato: Párrafos cortos con saltos de línea entre ideas`;
                     const effectiveModel = model;
                     
                     const messagesForApi = [
-                        { role: 'system', content: systemPrompt },
+                        { role: 'system', content: systemPromptFinal },
                         ...conversationHistory
                     ];
 
@@ -924,6 +964,10 @@ Formato: Párrafos cortos con saltos de línea entre ideas`;
 
                             let respuestaFinal = followUpData.choices?.[0]?.message?.content?.trim();
 
+                            if (respuestaFinal) {
+                                respuestaFinal = this.sanitizeResponse(respuestaFinal);
+                            }
+
                             if (!respuestaFinal) {
                                 console.log('⚠️ Follow-up sin contenido, respuesta completa:', JSON.stringify(followUpData));
                                 respuestaFinal = toolCall.function.name === 'buscar_web'
@@ -941,6 +985,8 @@ Formato: Párrafos cortos con saltos de línea entre ideas`;
                     }
 
                     let botResponse = data.choices[0].message.content.trim();
+
+                    botResponse = this.sanitizeResponse(botResponse);
 
                     if (!isStory) {
                         botResponse = botResponse.replace(/^[А-Яа-яЁё\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF]+.*?\n\n/s, '');

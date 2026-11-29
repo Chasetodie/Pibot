@@ -1,4 +1,5 @@
 const { MsEdgeTTS, OUTPUT_FORMAT } = require('msedge-tts');
+const { KittenTTS } = require('kitten-tts-js');
 const fs = require('fs/promises');
 const path = require('path');
 const DDG = require('duck-duck-scrape');
@@ -49,6 +50,8 @@ class ToolsSystem {
         this.audioCache = new Map();
         this.CACHE_TTL = 10 * 60 * 1000;
 
+        this.kittenTTS = null;
+        this.kittenLoading = false;
     }
 
     get tools() {
@@ -127,12 +130,57 @@ class ToolsSystem {
         }
     }
 
+    async initKittenTTS() {
+        if (this.kittenTTS || this.kittenLoading) return;
+        this.kittenLoading = true;
+        try {
+            console.log('🐈 Inicializando KittenTTS (micro)...');
+            this.kittenTTS = await KittenTTS.create({
+                model: 'micro',
+                storageDirectory: '.cache/kittentts',
+                defaultVoice: 'bella'
+            });
+            console.log('✅ KittenTTS listo y cargado.');
+        } catch (err) {
+            console.error('❌ Error inicializando KittenTTS:', err);
+            this.kittenTTS = null;
+        } finally {
+            this.kittenLoading = false;
+        }
+    }
+
     async generateAudio(text, timeoutMs = 30000) {
         const cached = this.audioCache.get(text);
         if (cached && cached.expira > Date.now()) {
             const archivoCache = path.join(TTS_OUTPUT_DIR, cached.url.split('/').pop());
             if (await fs.access(archivoCache).then(() => true).catch(() => false)) return cached.url;
             this.audioCache.delete(text);
+        }
+
+        await this.initKittenTTS();
+        if (this.kittenTTS) {
+            try {
+                console.log('🎙️ Generando audio con KittenTTS...');
+                const result = await this.kittenTTS.generate(text, { voice: 'bella' });
+                const audioBuffer = Buffer.from(result.wavData());
+
+                await fs.mkdir(TTS_OUTPUT_DIR, { recursive: true });
+                const fileName = `tts_${Date.now()}_${Math.floor(Math.random() * 1000)}.wav`;
+                const filePath = path.join(TTS_OUTPUT_DIR, fileName);
+                await fs.writeFile(filePath, audioBuffer);
+
+                const dominio = process.env.NGROK_DOMAIN
+                    ? (process.env.NGROK_DOMAIN.startsWith('http') ? process.env.NGROK_DOMAIN : `https://${process.env.NGROK_DOMAIN}`)
+                    : '';
+                const url = `${dominio}/tts/${fileName}`;
+
+                this.audioCache.set(text, { url, expira: Date.now() + this.CACHE_TTL });
+                setTimeout(() => fs.unlink(filePath).catch(() => {}), 120000);
+                return url;
+
+            } catch (kittenError) {
+                console.error('❌ Falló KittenTTS, usando msedge-tts de respaldo:', kittenError.message);
+            }
         }
 
         let audioBuffer = null;

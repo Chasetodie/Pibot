@@ -3,6 +3,7 @@ const cors = require('cors');
 const path = require('path');
 const rateLimit = require('express-rate-limit');
 const jwt = require('jsonwebtoken');
+const { PermissionFlagsBits } = require('discord.js');
 
 const ORIGENES_PERMITIDOS = [
   'http://localhost:5173',
@@ -23,35 +24,130 @@ function guardarEnCache(key, data) {
   cache.set(key, { data, timestamp: Date.now() });
 }
 
-function verificarAdminDelServidor(req, res, next) {
-  const authHeader = req.headers.authorization; // formato esperado: "Bearer <token>"
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'No autenticado' });
+function invalidarPermisos({ userId = null, guildId = null } = {}) {
+  for (const key of [...cache.keys()]) {
+    if (key.startsWith('admin-guilds-')) {
+      if (!userId || key === `admin-guilds-${userId}`) cache.delete(key);
+    } else if (key.startsWith('admin-')) {
+      const coincideUser = !userId || key.startsWith(`admin-${userId}-`);
+      const coincideGuild = !guildId || key.endsWith(`-${guildId}`);
+      if (coincideUser && coincideGuild) cache.delete(key);
+    }
   }
+}
 
-  const token = authHeader.split(' ')[1];
-
-  let payload;
-  try {
-    payload = jwt.verify(token, process.env.JWT_SECRET);
-  } catch (err) {
-    return res.status(401).json({ error: 'Sesión inválida o expirada, vuelve a iniciar sesión' });
+setInterval(() => {
+  const limite = Date.now() - 10 * 60 * 1000;
+  for (const [key, entrada] of cache) {
+    if (entrada.timestamp < limite) cache.delete(key);
   }
+}, 5 * 60 * 1000).unref();
 
-  const { guildId } = req.params;
-  const esAdminAqui = payload.adminGuilds.some(g => g.id === guildId);
+const TTL_PERMISOS = 45 * 1000;
+const TTL_LISTA_SERVERS = 3 * 1000;
+const JWT_DURACION = '30d';
+const RENOVAR_DESPUES_DE_SEG = 24 * 60 * 60;
 
-  if (!esAdminAqui) {
-    return res.status(403).json({ error: 'No tienes permisos de administrador en este servidor' });
+function sesionDeslizante(req, res, next) {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    try {
+      const payload = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET);
+      const edad = Math.floor(Date.now() / 1000) - payload.iat;
+
+      if (edad >= RENOVAR_DESPUES_DE_SEG) {
+        const nuevo = jwt.sign(
+          { userId: payload.userId, username: payload.username, avatar: payload.avatar },
+          process.env.JWT_SECRET,
+          { expiresIn: JWT_DURACION }
+        );
+        res.setHeader('X-Refreshed-Token', nuevo);
+      }
+    } catch {
+    }
   }
-
-  req.usuario = payload;
   next();
+}
+
+async function obtenerGuildsAdminCacheado(client, userId) {
+  const key = `admin-guilds-${userId}`;
+  const cacheado = obtenerDeCache(key, TTL_LISTA_SERVERS);
+  if (cacheado) return cacheado;
+
+  const guilds = await obtenerGuildsAdmin(client, userId);
+  guardarEnCache(key, guilds);
+  return guilds;
+}
+
+async function esAdminEnGuild(client, userId, guild) {
+  const key = `admin-${userId}-${guild.id}`;
+  const cacheado = obtenerDeCache(key, TTL_PERMISOS);
+  if (cacheado !== null) return cacheado;
+
+  try {
+    const member = await guild.members.fetch({ user: userId, force: true });
+    const esAdmin = member.permissions.has(PermissionFlagsBits.Administrator);
+    guardarEnCache(key, esAdmin);
+    return esAdmin;
+  } catch (err) {
+    if (err.code === 10007) guardarEnCache(key, false);
+    return false;
+  }
+}
+
+async function obtenerGuildsAdmin(client, userId) {
+  const resultados = await Promise.all(
+    [...client.guilds.cache.values()].map(async guild => {
+      try {
+        const member = await guild.members.fetch({ user: userId, force: true });
+        return member.permissions.has(PermissionFlagsBits.Administrator) ? guild : null;
+      } catch {
+        return null;
+      }
+    })
+  );
+  return resultados.filter(Boolean).map(g => ({ id: g.id, name: g.name, icon: g.icon }));
+}
+
+function crearVerificarAdmin(client) {
+  return async function verificarAdminDelServidor(req, res, next) {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: 'No autenticado' });
+    }
+
+    let payload;
+    try {
+      payload = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET);
+    } catch {
+      return res.status(401).json({ error: 'Sesión inválida o expirada, vuelve a iniciar sesión' });
+    }
+
+    const guild = client.guilds.cache.get(req.params.guildId);
+    if (!guild) return res.status(404).json({ error: 'El bot no está en ese servidor' });
+
+    if (!(await esAdminEnGuild(client, payload.userId, guild))) {
+      return res.status(403).json({ error: 'No tienes permisos de administrador en este servidor' });
+    }
+
+    req.usuario = payload;
+    next();
+  };
 }
 
 function iniciarApiServer(client, economy, guildConfig, port) {
   const app = express();
   app.set('trust proxy', 1);
+
+  const verificarAdminDelServidor = crearVerificarAdmin(client);
+
+  client.on('guildCreate', () => invalidarPermisos());
+  client.on('guildDelete', () => invalidarPermisos());
+  client.on('roleUpdate', (_viejo, nuevo) => invalidarPermisos({ guildId: nuevo.guild.id }));
+  client.on('roleDelete', rol => invalidarPermisos({ guildId: rol.guild.id }));
+  client.on('guildMemberUpdate', (_viejo, nuevo) =>
+    invalidarPermisos({ userId: nuevo.id, guildId: nuevo.guild.id })
+  );
 
   app.use(cors({
     origin: (origin, callback) => {
@@ -60,7 +156,8 @@ function iniciarApiServer(client, economy, guildConfig, port) {
       } else {
         callback(new Error('Origen no permitido por CORS'));
       }
-    }
+    },
+    exposedHeaders: ['X-Refreshed-Token']
   }));
 
   app.use('/tts', express.static(path.join(__dirname, 'tts_output')));
@@ -73,13 +170,14 @@ function iniciarApiServer(client, economy, guildConfig, port) {
     message: { error: 'Demasiadas peticiones. Intenta de nuevo en un momento.' }
   });
   app.use('/api/', limitador);
+  app.use('/api/', sesionDeslizante);
 
   app.get('/api/leaderboard', async (req, res) => {
     try {
       const tipo = req.query.type === 'level' ? 'level' : 'money';
       const cacheKey = `leaderboard-${tipo}`;
 
-      const cacheado = obtenerDeCache(cacheKey, 60 * 1000); // 60s de vida
+      const cacheado = obtenerDeCache(cacheKey, 60 * 1000);
       if (cacheado) {
         return res.json(cacheado);
       }
@@ -130,7 +228,7 @@ function iniciarApiServer(client, economy, guildConfig, port) {
   app.get('/api/stats', async (req, res) => {
     try {
       const cacheKey = 'stats-globales';
-      const cacheado = obtenerDeCache(cacheKey, 120 * 1000); // 2 min de vida (cambia aún más lento)
+      const cacheado = obtenerDeCache(cacheKey, 120 * 1000);
       if (cacheado) {
         return res.json(cacheado);
       }
@@ -198,7 +296,7 @@ function iniciarApiServer(client, economy, guildConfig, port) {
 
       for (const [clave, valor] of entradas) {
         if (valor === '') {
-          await guildConfig.set(guildId, clave, null); // o el método que tengas para "borrar"
+          await guildConfig.set(guildId, clave, null);
         } else {
           await guildConfig.set(guildId, clave, valor);
         }
@@ -218,17 +316,15 @@ function iniciarApiServer(client, economy, guildConfig, port) {
         return res.status(401).json({ error: 'No autenticado' });
       }
 
-      const token = authHeader.split(' ')[1];
       let payload;
       try {
-        payload = jwt.verify(token, process.env.JWT_SECRET);
+        payload = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET);
       } catch {
         return res.status(401).json({ error: 'Sesión inválida o expirada' });
       }
 
-      const guildsConPibot = payload.adminGuilds.filter(g => client.guilds.cache.has(g.id));
-
-      res.json({ guilds: guildsConPibot });
+      const guilds = await obtenerGuildsAdminCacheado(client, payload.userId);
+      res.json({ guilds });
     } catch (error) {
       console.error('❌ Error en /api/my-guilds:', error);
       res.status(500).json({ error: 'Error interno al obtener servidores' });
@@ -245,7 +341,7 @@ function iniciarApiServer(client, economy, guildConfig, port) {
       }
 
       const canales = guild.channels.cache
-        .filter(c => c.type === 0) // 0 = canal de texto
+        .filter(c => c.type === 0)
         .map(c => ({ id: c.id, name: c.name }))
         .sort((a, b) => a.name.localeCompare(b.name));
 
@@ -291,20 +387,10 @@ function iniciarApiServer(client, economy, guildConfig, port) {
       });
       const user = await userResponse.json();
 
-      const guildsResponse = await fetch('https://discord.com/api/users/@me/guilds', {
-        headers: { Authorization: `Bearer ${tokenData.access_token}` }
-      });
-      const allGuilds = await guildsResponse.json();
-
-      const ADMIN_PERM = 0x8;
-      const adminGuilds = allGuilds
-        .filter(g => (BigInt(g.permissions) & BigInt(ADMIN_PERM)) === BigInt(ADMIN_PERM))
-        .map(g => ({ id: g.id, name: g.name, icon: g.icon }));
-
       const ourToken = jwt.sign(
-        { userId: user.id, username: user.username, avatar: user.avatar, adminGuilds },
+        { userId: user.id, username: user.username, avatar: user.avatar },
         process.env.JWT_SECRET,
-        { expiresIn: '3d' }
+        { expiresIn: JWT_DURACION }
       );
 
       res.json({ token: ourToken, user: { id: user.id, username: user.username, displayName: user.global_name || user.username, avatar: user.avatar } });

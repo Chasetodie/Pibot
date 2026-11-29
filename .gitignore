@@ -18,3 +18,5 @@ node_modules/
 # Shit
 onlycommandsnew.txt
 tts_output/
+test-onnx.js
+test-tts.js

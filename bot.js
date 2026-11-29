@@ -1,5 +1,5 @@
 const { Client, GatewayIntentBits, ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, SlashCommandBuilder, Events, REST, Routes, Collection, ActivityType } = require('discord.js');
-const { Options } = require('discord.js'); // agregar al inicio del archivo si no está
+const { Options } = require('discord.js');
 const { iniciarApiServer } = require('./apiServer.js');
 const express = require('express');
 const fs = require('fs');
@@ -10,12 +10,11 @@ if (process.env.TESTING === 'true') {
     console.log('DB_HOST:', process.env.DB_HOST);
     console.log('TOKEN:', process.env.TOKEN ? 'cargado' : 'vacío');
 }
-//nomas
 const PORT = process.env.PORT || 3000;
-const EconomySystem = require('./src/systems/economy.js'); // Importar el sistema de economia
+const EconomySystem = require('./src/systems/economy.js');
 const EventsSystem = require('./src/systems/events.js');
 const TradeSystem = require('./src/systems/trade.js');
-const MinigamesSystem = require('./src/systems/minigames.js'); // Importar el sistema de minijuegos
+const MinigamesSystem = require('./src/systems/minigames.js');
 const AchievementsSystem = require('./src/systems/achievements.js');
 const BettingSystem = require('./src/systems/betting.js');
 const MissionsSystem = require('./src/systems/missions.js');
@@ -29,8 +28,6 @@ const ImageGenSystem = require('./src/systems/imageGen.js');
 const GuildLevels = require('./src/systems/guild-levels.js');
 const MaintenanceSystem = require('./src/systems/maintenance.js')
 const ToolsSystem = require('./src/systems/toolsSystem.js');
-//const ThingsShop = require('./things-shop');
-//require('./admin-panel')(app); // Pasar el servidor express existente
 const {
     AuctionSystem,
     CraftingSystem
@@ -45,7 +42,6 @@ if (typeof File === 'undefined') {
   };
 }
 
-// Configuración del bot de Discord con TODOS los intents necesarios
 const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
@@ -58,26 +54,20 @@ const client = new Client({
     ],
     makeCache: Options.cacheWithLimits({
         ...Options.DefaultMakeCacheSettings,
-        MessageManager: 50,      // Pocos mensajes en caché
-        UserManager: 200,        // Algunos usuarios
-        GuildMemberManager: 200, // Algunos miembros
-        // Roles y channels SÍ se cachean (necesario para permisos)
+        MessageManager: 50,      
+        UserManager: 200,        
+        GuildMemberManager: 200,
     }),
 });
 
-//Crear instancia del sistema de economia
 const economy = new EconomySystem(client);
 
-//Crear instancia del sistema de Misiones
 const missions = new MissionsSystem(economy);
 
-//Crear instancia del sistema de Achievements
 const achievements = new AchievementsSystem(economy);
 
-//Crear instancia del sistema de Tienda
 const shop = new ShopSystem(economy);
 
-//Crear instancia del sistema de Minijuegos
 const minigames = new MinigamesSystem(economy, shop, client);
 
 const imageGen = new ImageGenSystem();
@@ -100,9 +90,6 @@ const guildConfig = new GuildConfig(database);
 
 const guildLevels = new GuildLevels(database, guildConfig);
 
-//const thingsShop = new ThingsShop();
-
-//Crear instancia del sistema de Eventos
 const events = new EventsSystem(economy, client, guildConfig);
 shop.connectEventsSystem(events);
 missions.connectEventsSystem(events);
@@ -118,13 +105,11 @@ setTimeout(async () => {
 setInterval(async () => {
     await economy.database.cleanExpiredTreasureMaps();
     
-    // Obtener contratos expirados antes de limpiarlos
     const [expiredContracts] = await economy.database.pool.execute(
         'SELECT * FROM contracts WHERE expires_at <= ? AND active = 1',
         [Date.now()]
     );
 
-    // Notificar a cada contratante
     for (const contract of expiredContracts) {
         try {
             const embed = new EmbedBuilder()
@@ -154,7 +139,6 @@ setInterval(async () => {
     await economy.database.cleanExpiredContracts();
 }, 60 * 60 * 1000);
 
-// Checker diario: herencia + aniversarios
 setInterval(async () => {
     try {
         await economy.checkInactiveSpouses();
@@ -162,7 +146,6 @@ setInterval(async () => {
     } catch (e) { console.error('❌ Error checker matrimonios:', e.message); }
 }, 24 * 60 * 60 * 1000);
 
-// Checker de plagas en huerto — cada hora
 setInterval(async () => {
     try {
         const activeGardens = await economy.database.getActiveGardens();
@@ -184,7 +167,6 @@ setInterval(async () => {
     } catch (e) { console.error('❌ Error checker plagas:', e.message); }
 }, 60 * 60 * 1000);
 
-// Checker de enfermedades de mascotas — cada 12h
 setInterval(async () => {
     try {
         const allPets = await economy.database.getAllPetsForPlague();
@@ -211,7 +193,6 @@ setInterval(async () => {
             }
         }
 
-        // Consecuencias de enfermedad prolongada
         const sickPets = await economy.database.getSickPets();
         for (const pet of sickPets) {
             if (!pet.sick_since) continue;
@@ -258,15 +239,17 @@ const userCooldowns = new Map();
 const messageBatch = [];
 const PROCESSING_QUEUE = [];
 
-// CONFIGURACIÓN AGRESIVA
+const streakLostCooldown = new Map();
+const STREAK_LOST_COOLDOWN = 6 * 60 * 60 * 1000;
+
 const CONFIG = {
-    XP_COOLDOWN: 3000,        // 10 segundos (aumentado)
-    MAX_MESSAGES_PER_SECOND: 3, // Máximo 3 mensajes procesados por segundo
-    MAX_CACHE_SIZE: 500,       // Reducido a 500
-    BATCH_SIZE: 5,             // Procesar en lotes de 5
-    PROCESSING_INTERVAL: 2000,  // Procesar cada 2 segundos
-    MEMORY_LIMIT: 150,         // MB límite antes de parar todo
-    EMERGENCY_MODE: false      // Modo emergencia
+    XP_COOLDOWN: 3000,        
+    MAX_MESSAGES_PER_SECOND: 3,
+    MAX_CACHE_SIZE: 500,       
+    BATCH_SIZE: 5,             
+    PROCESSING_INTERVAL: 2000, 
+    MEMORY_LIMIT: 150,         
+    EMERGENCY_MODE: false
 };
 
 let isProcessing = false;
@@ -278,7 +261,6 @@ function cleanupCache() {
         const now = Date.now();
         const entries = Array.from(userCooldowns.entries());
         
-        // Ordenar por tiempo y mantener solo los más recientes
         const recent = entries
             .filter(([_, time]) => now - time < COOLDOWN_TIME * 2)
             .slice(-MAX_CACHE_SIZE / 2);
@@ -301,7 +283,6 @@ function checkMessageRate() {
     }
 }
 
-// LIMPIEZA AGRESIVA DE MEMORIA
 function aggressiveCleanup() {
     userCooldowns.clear();
     messageBatch.length = 0;
@@ -313,7 +294,6 @@ function aggressiveCleanup() {
     }
 }
 
-// PROCESADOR DE LOTES (BATCH PROCESSING)
 async function processBatch() {
     if (isProcessing || messageBatch.length === 0) return;
     
@@ -333,7 +313,6 @@ async function processBatch() {
     isProcessing = false;
 }
 
-// PROCESAMIENTO SEGURO DE MENSAJES
 async function processMessageSafe({ message, userId, now }) {
     try {
         const [xpResult, guildXpResult] = await Promise.allSettled([
@@ -344,18 +323,15 @@ async function processMessageSafe({ message, userId, now }) {
             guildLevels.processMessage(userId, message.guild?.id)
         ]);
 
-        // Level up global
         if (xpResult.status === 'fulfilled' && xpResult.value?.levelUp) {
             const channelId = await guildConfig.get(message.guild.id, 'levelup_channel');
             const channel = channelId ? message.guild.channels.cache.get(channelId) : null;
             if (channel) await sendLevelUpSafe(message, xpResult.value, channel);
 
-            // Hito de mentoría
             if (xpResult.value?.mentorMilestone) {
                 const { mentorMilestone } = xpResult.value;
                 const milestoneChannel = channel || message.channel;
 
-                // Anuncio en canal
                 milestoneChannel.send({
                     embeds: [new EmbedBuilder()
                         .setTitle(`🎓 ${mentorMilestone.milestone.label}`)
@@ -366,7 +342,6 @@ async function processMessageSafe({ message, userId, now }) {
             }
         }
 
-        // Level up del servidor
         if (guildXpResult.status === 'fulfilled' && guildXpResult.value?.levelUp) {
             const channelId = await guildConfig.get(message.guild.id, 'guild_levelup_channel');
             const channel = channelId ? message.guild.channels.cache.get(channelId) : message.channel;
@@ -382,7 +357,6 @@ async function processMessageSafe({ message, userId, now }) {
             }
         }
 
-        // XP aleatoria para mascotas por mensaje
         if (xpResult.status === 'fulfilled') {
             economy.addPetXP(userId).then(evolutions => {
                 if (!evolutions?.length) return;
@@ -401,7 +375,6 @@ async function processMessageSafe({ message, userId, now }) {
     }
 }
 
-// LEVEL UP SEGURO Y SIMPLE
 async function sendLevelUpSafe(message, xpResult, channel) {
     try {
         const levelUpEmbed = new EmbedBuilder()
@@ -416,7 +389,6 @@ async function sendLevelUpSafe(message, xpResult, channel) {
             .setColor('#FFD700')
             .setTimestamp();
         
-        // ✅ AGREGAR - Mostrar bonus por nivel si existe
         if (xpResult.levelBonus && xpResult.levelBonus > 0) {
             levelUpEmbed.addFields({
                 name: '⭐ Bonus por Nivel',
@@ -425,14 +397,12 @@ async function sendLevelUpSafe(message, xpResult, channel) {
             });
         }
         
-        // ✅ AGREGAR - Total final
         levelUpEmbed.addFields({
             name: '💰 Total Ganado',
             value: `**${xpResult.reward} π-b$**`,
             inline: false
         });
         
-        // Si hay mensaje de evento
         if (xpResult.eventMessage) {
             levelUpEmbed.addFields({
                 name: '🎉 Extra por Eventos',
@@ -452,7 +422,6 @@ async function sendLevelUpSafe(message, xpResult, channel) {
 }
 
 const commands = [
-    // ── ECONOMÍA ─────────────────────────────────────────────
     new SlashCommandBuilder()
         .setName('balance')
         .setDescription('Ver tu balance de monedas')
@@ -604,7 +573,6 @@ const commands = [
             ))
         .addUserOption(o => o.setName('usuario').setDescription('Usuario (para asignar mentor)').setRequired(false)),
 
-    // ── TIENDA ────────────────────────────────────────────────
     new SlashCommandBuilder()
         .setName('tienda')
         .setDescription('Comandos de la tienda')
@@ -649,7 +617,6 @@ const commands = [
             .addSubcommand(sub => sub.setName('daily').setDescription('Bonus VIP diario'))
             .addSubcommand(sub => sub.setName('help').setDescription('Ayuda de comandos VIP'))),
 
-    // ── MINIJUEGOS ────────────────────────────────────────────
     new SlashCommandBuilder()
         .setName('coinflip')
         .setDescription('Lanzamiento de moneda')
@@ -709,7 +676,6 @@ const commands = [
         .setName('vending')
         .setDescription('Usar la máquina expendedora'),
 
-    // /russian agrupa: russian, shoot, startrussian, cancelrussian
     new SlashCommandBuilder()
         .setName('russian')
         .setDescription('Ruleta rusa')
@@ -731,7 +697,6 @@ const commands = [
         .setName('minigames')
         .setDescription('Ver lista de todos los minijuegos'),
 
-    // /uno agrupa: ujoin, ustart, ucancel, uplay, upickup, ushowhand, utable, sayuno, ucallout
     new SlashCommandBuilder()
         .setName('uno')
         .setDescription('Jugar al UNO')
@@ -781,7 +746,6 @@ const commands = [
         .addStringOption(o => o.setName('categoria').setDescription('Categoría (ej: anime, historia)').setRequired(false))
         .addIntegerOption(o => o.setName('apuesta').setDescription('Cantidad a apostar (solo para multi)').setRequired(false).setMinValue(0)),
 
-    // /apuesta agrupa: bet, acceptbet, declinebet, mybets, betstats, resolvebet, cancelbet
     new SlashCommandBuilder()
         .setName('apuesta')
         .setDescription('Sistema de apuestas')
@@ -801,7 +765,6 @@ const commands = [
         .addStringOption(o => o.setName('id').setDescription('ID de apuesta (para resolver/cancelar)').setRequired(false))
         .addStringOption(o => o.setName('ganador').setDescription('ID del ganador (para resolver)').setRequired(false)),
 
-    // /trade agrupa: trade, tradeadd, trademoney, tradeaccept, tradecancel, tradeshow
     new SlashCommandBuilder()
         .setName('trade')
         .setDescription('Sistema de intercambios')
@@ -818,7 +781,6 @@ const commands = [
         .addStringOption(o => o.setName('item').setDescription('ID del item (para agregar item)').setRequired(false))
         .addIntegerOption(o => o.setName('cantidad').setDescription('Cantidad de item o dinero').setRequired(false).setMinValue(1)),
 
-    // /subasta agrupa: auction, bid, auctionshow
     new SlashCommandBuilder()
         .setName('subasta')
         .setDescription('Sistema de subastas')
@@ -833,7 +795,6 @@ const commands = [
         .addIntegerOption(o => o.setName('duracion').setDescription('Duración en minutos (para crear)').setRequired(false).setMinValue(1))
         .addStringOption(o => o.setName('id').setDescription('ID de subasta (para pujar)').setRequired(false)),
 
-    // /craft agrupa: craft, craftqueue, cancelcraft, recipes
     new SlashCommandBuilder()
         .setName('craft')
         .setDescription('Sistema de crafteo')
@@ -848,7 +809,6 @@ const commands = [
         .addIntegerOption(o => o.setName('cantidad').setDescription('Cantidad a craftear o nº a cancelar').setRequired(false).setMinValue(1))
         .addStringOption(o => o.setName('categoria').setDescription('Categoría de recetas').setRequired(false)),
 
-    // /logros agrupa: achievements, allachievements, progress, detectachievements
     new SlashCommandBuilder()
         .setName('logros')
         .setDescription('Logros y progreso')
@@ -867,7 +827,6 @@ const commands = [
         .addSubcommand(sub => sub.setName('detectar').setDescription('Detectar logros pendientes'))
         .addSubcommand(sub => sub.setName('detectall').setDescription('Detectar logros de todos los miembros')),
 
-    // /misiones agrupa: missions, blockmissions, unblockmissions
     new SlashCommandBuilder()
         .setName('misiones')
         .setDescription('Misiones')
@@ -879,7 +838,6 @@ const commands = [
             ))
         .addUserOption(o => o.setName('usuario').setDescription('Ver misiones de otro usuario').setRequired(false)),
 
-    // /chat agrupa: chat, clearchat, chathelp, orstatus, chatstats
     new SlashCommandBuilder()
         .setName('chatbot')
         .setDescription('Comandos del chat con IA')
@@ -890,7 +848,6 @@ const commands = [
         .addSubcommand(sub => sub.setName('stats').setDescription('Ver estadísticas del chat'))
         .addSubcommand(sub => sub.setName('help').setDescription('Ver ayuda del chat')),
 
-    // /m agrupa todos los comandos de música
     new SlashCommandBuilder()
         .setName('music')
         .setDescription('Comandos de música')
@@ -928,7 +885,6 @@ const commands = [
         .addSubcommand(sub => sub.setName('changenode').setDescription('Forzar reconexión al mejor nodo de música'))
         .addSubcommand(sub => sub.setName('statusnode').setDescription('Ver el estado de todos los nodos')),
 
-    // ── NSFW ──────────────────────────────────────────────────
     new SlashCommandBuilder()
         .setName('nsfw')
         .setDescription('Imágenes NSFW (solo canales NSFW)')
@@ -951,13 +907,11 @@ const commands = [
         .setDescription('Versión alternativa de fuck (solo canales NSFW)')
         .addUserOption(o => o.setName('usuario').setDescription('Usuario a mencionar').setRequired(true)),
 
-    // ── IMAGEN IA ─────────────────────────────────────────────
     new SlashCommandBuilder()
         .setName('imagine')
         .setDescription('Generar una imagen con IA')
         .addStringOption(o => o.setName('prompt').setDescription('Descripción de la imagen').setRequired(true)),
 
-    // ── NIVELES DEL SERVIDOR ──────────────────────────────────
     new SlashCommandBuilder()
         .setName('srank')
         .setDescription('Ver tu nivel en el servidor'),
@@ -966,7 +920,6 @@ const commands = [
         .setName('servtop')
         .setDescription('Ver el ranking de niveles del servidor'),
 
-    // ── EVENTOS Y MISC ────────────────────────────────────────
     new SlashCommandBuilder()
         .setName('events')
         .setDescription('Ver eventos activos'),
@@ -1021,7 +974,6 @@ const rest = new REST({ version: '10' }).setToken(process.env.TOKEN);
   }
 })();
 
-// Evento cuando el bot está listo
 client.once('ready', async () => {
     console.log(`✅ Bot conectado como ${client.user.tag}`);
     await guildConfig.initTable();
@@ -1042,20 +994,17 @@ client.once('ready', async () => {
         
         console.log(`🔍 Memoria: ${heapUsedMB}MB | Cache usuarios: ${userCooldowns.size}`);
         
-        // Si la memoria está alta, limpiar más agresivamente
         if (heapUsedMB > 200) {
             console.warn('⚠️ Memoria alta - limpiando cache');
             userCooldowns.clear();
             
-            // Forzar garbage collection si está disponible
             if (global.gc) {
                 global.gc();
                 console.log('🧹 Garbage collection ejecutado');
             }
         }
-    }, 60000); // Cada minuto
+    }, 60000);
     
-    // Establecer guilds y arrancar eventos automáticos
     const guildsArray = [...client.guilds.cache.values()];
     console.log('📋 Servidores actuales:');
     guildsArray.forEach(g => {
@@ -1068,11 +1017,9 @@ client.once('ready', async () => {
         events.getGuildEvents(guild.id);
     }
 
-    // Iniciar loop de eventos automáticos (faltaba llamarlo)
     events.startEventLoop();
 });
 
-// Se reafirma si el bot se reconecta al gateway
 client.on('shardResume', () => {
     setPibotPresence();
 });
@@ -1094,7 +1041,6 @@ client.on('guildMemberRemove', async (member) => {
         const pibaMatch = nickname.match(/^Piba (\d+)$/);
         
         if (pibeMatch) {
-            // ✅ OBTENER CONTADOR ACTUAL
             const currentCount = await economy.database.getCounter('pibe_counter');
             const numero = parseInt(pibeMatch[1]);
             
@@ -1125,13 +1071,11 @@ client.on('guildMemberAdd', async (member) => {
 
         console.log(`🎉 Nuevo miembro: ${member.user.tag}`);
 
-        // Crear el embed para el mensaje directo
         const embed = new EmbedBuilder()
             .setTitle('¡Bienvenido/a a Los Pibes del Átomo!')
             .setDescription('Por favor selecciona tu género para asignarte un apodo:')
             .setColor('#5865F2');
         
-        // ✅ OBTENER CONTADORES DESDE LA BASE DE DATOS
         const pibeCount = await economy.database.getCounter('pibe_counter');
         const pibaCount = await economy.database.getCounter('piba_counter');
         
@@ -1142,7 +1086,6 @@ client.on('guildMemberAdd', async (member) => {
         
         embed.setFooter({ text: 'Haz clic en uno de los botones para continuar' });
 
-        // Crear los botones
         const row = new ActionRowBuilder()
             .addComponents(
                 new ButtonBuilder()
@@ -1157,7 +1100,6 @@ client.on('guildMemberAdd', async (member) => {
                     .setEmoji('🔴')
             );
 
-        // Enviar DM...
         try {
             console.log(`📩 Intentando DM con REST API para ${member.user.tag}`);
             
@@ -1210,7 +1152,7 @@ client.on('guildCreate', async (guild) => {
                 { name: '⚙️ Configuración inicial', value: 'Un admin puede configurar todo desde el [Dashboard Web](https://pibot.is-a.dev/), o usar `>svconfig` para ver el estado actual.', inline: false },
                 { name: '📖 Comandos', value: 'Usa `>help` para ver todos los comandos disponibles.', inline: false }
             )
-            .setFooter({ text: 'Pi-Bot • Usa >help para empezar' })
+            .setFooter({ text: 'Pibot • Usa >help para empezar' })
             .setTimestamp();
 
         const systemChannel = guild.systemChannel || guild.channels.cache.find(c => c.type === 0 && c.permissionsFor(guild.members.me).has('SendMessages'));
@@ -1231,7 +1173,6 @@ client.on('messageReactionAdd', async (reaction, user) => {
     }
     
     try {
-        // Asegurarse de que la reacción esté completamente cargada
         if (reaction.partial) {
             console.log('📦 Reacción parcial, cargando...');
             try {
@@ -1243,7 +1184,6 @@ client.on('messageReactionAdd', async (reaction, user) => {
             }
         }
 
-        // Verificar que el sistema de misiones esté disponible
         if (!economy || !economy.missions) {
             console.log('❌ Sistema de economy o missions no disponible');
             return;
@@ -1251,7 +1191,6 @@ client.on('messageReactionAdd', async (reaction, user) => {
 
         console.log(`🎯 Actualizando progreso de misiones para ${user.id}`);
 
-        // Actualizar progreso de misiones
         const completedMissions = await economy.missions.updateMissionProgress(
             user.id, 
             'reactions_given'
@@ -1259,7 +1198,6 @@ client.on('messageReactionAdd', async (reaction, user) => {
 
         console.log(`📊 Misiones completadas: ${completedMissions.length}`);
 
-        // Notificar misiones completadas si hay alguna
         if (completedMissions.length > 0) {
             console.log('🎉 Notificando misiones completadas');
             const fakeMessage = {
@@ -1276,9 +1214,7 @@ client.on('messageReactionAdd', async (reaction, user) => {
     }
 });
 
-// Evento para manejar interacciones con botones
 client.on('interactionCreate', async (interaction) => {
-    // ── SLASH COMMANDS ────────────────────────────────────────
     if (interaction.isChatInputCommand()) {
         const cmd = interaction.commandName;
  
@@ -1326,7 +1262,6 @@ client.on('interactionCreate', async (interaction) => {
         try {
             switch (cmd) {
  
-                // ── ECONOMÍA ──────────────────────────────────
                 case 'balance': {
                     const t = interaction.options.getMember('usuario');
                     if (t) addMember(t);
@@ -1464,12 +1399,10 @@ client.on('interactionCreate', async (interaction) => {
                     break;
                 }
  
-                // ── TIENDA ────────────────────────────────────
                 case 'tienda': {
                     const group = interaction.options.getSubcommandGroup(false);
                     const sub = interaction.options.getSubcommand();
 
-                    // Grupo VIP
                     if (group === 'vip') {
                         const vipMap = { dashboard: 'vip', work: 'vipwork', gamble: 'vipgamble', boost: 'vipboost', daily: 'vipdaily', help: 'viphelp' };
                         fakeMessage.content = `>${vipMap[sub]}`;
@@ -1527,7 +1460,6 @@ client.on('interactionCreate', async (interaction) => {
                     break;
                 }
  
-                // ── MINIJUEGOS ────────────────────────────────
                 case 'coinflip': {
                     const lado    = interaction.options.getString('lado');
                     const apuesta = interaction.options.getInteger('apuesta');
@@ -1630,7 +1562,6 @@ client.on('interactionCreate', async (interaction) => {
                     await minigames.processCommand(fakeMessage);
                     break;
  
-                // ── TRIVIA ────────────────────────────────────
                 case 'trivia': {
                     const modo  = interaction.options.getString('modo') || 'normal';
                     const dif   = interaction.options.getString('dificultad') || '';
@@ -1649,7 +1580,6 @@ client.on('interactionCreate', async (interaction) => {
                     break;
                 }
  
-                // ── UNO ───────────────────────────────────────
                 case 'uno': {
                     const accion = interaction.options.getString('accion');
                     const apuesta = interaction.options.getInteger('apuesta') || 150;
@@ -1674,7 +1604,6 @@ client.on('interactionCreate', async (interaction) => {
                     break;
                 }
  
-                // ── APUESTAS ──────────────────────────────────
                 case 'apuesta': {
                     const accion = interaction.options.getString('accion');
                     const t      = interaction.options.getUser('usuario');
@@ -1700,7 +1629,6 @@ client.on('interactionCreate', async (interaction) => {
                     break;
                 }
  
-                // ── TRADING ───────────────────────────────────
                 case 'trade': {
                     const accion = interaction.options.getString('accion') || 'iniciar';
                     const t      = interaction.options.getUser('usuario');
@@ -1726,7 +1654,7 @@ client.on('interactionCreate', async (interaction) => {
                     const precio  = interaction.options.getInteger('precio') || 0;
                     const dur     = interaction.options.getInteger('duracion') || 60;
                     const id      = interaction.options.getString('id')      || '';
-                    const cant    = interaction.options.getInteger('precio') || 0; // reusa precio para bid
+                    const cant    = interaction.options.getInteger('precio') || 0;
                     switch (accion) {
                         case 'crear':
                             fakeMessage.content = (item && precio) ? `>auction ${item} ${precio} ${dur}` : '>auction';
@@ -1742,7 +1670,6 @@ client.on('interactionCreate', async (interaction) => {
                     break;
                 }
  
-                // ── CRAFTEO ───────────────────────────────────
                 case 'craft': {
                     const accion   = interaction.options.getString('accion') || 'recetas';
                     const receta   = interaction.options.getString('receta') || '';
@@ -1758,7 +1685,6 @@ client.on('interactionCreate', async (interaction) => {
                     break;
                 }
  
-                // ── MISIONES Y LOGROS ─────────────────────────
                 case 'logros': {
                     const sub = interaction.options.getSubcommand();
                     const subMap = { logros: 'achievements', todos: 'allachievements', progreso: 'progress', detectar: 'detectachievements', detectall: 'detectall' };
@@ -1792,7 +1718,6 @@ client.on('interactionCreate', async (interaction) => {
                     }
                     break;
                 }
-                // ── NIVELES DEL SERVIDOR ──────────────────────
                 case 'srank':
                     fakeMessage.content = '>srank';
                     await guildLevels.processCommand(fakeMessage, interaction.client);
@@ -1802,7 +1727,6 @@ client.on('interactionCreate', async (interaction) => {
                     await guildLevels.processCommand(fakeMessage, interaction.client);
                     break;
  
-                // ── MÚSICA ────────────────────────────────────
                 case 'music': {
                     const sub = interaction.options.getSubcommand();
                     const subMap = {
@@ -1834,7 +1758,6 @@ client.on('interactionCreate', async (interaction) => {
                     break;
                 }
  
-                // ── CHAT IA ───────────────────────────────────
                 case 'chatbot': {
                     const sub = interaction.options.getSubcommand();
                     const subMap = {
@@ -1850,7 +1773,6 @@ client.on('interactionCreate', async (interaction) => {
                     break;
                 }
  
-                // ── NSFW ──────────────────────────────────────
                 case 'nsfw': {
                     const tags = interaction.options.getString('tags')      || '';
                     const cant = interaction.options.getInteger('cantidad') || '';
@@ -1880,20 +1802,17 @@ client.on('interactionCreate', async (interaction) => {
                     break;
                 }
  
-                // ── IMAGEN IA ─────────────────────────────────
                 case 'imagine': {
                     fakeMessage.content = `>imagine ${interaction.options.getString('prompt')}`;
                     await imageGen.processCommand(fakeMessage);
                     break;
                 }
  
-                // ── EVENTOS ───────────────────────────────────
                 case 'events':
                     fakeMessage.content = '>events';
                     await allCommands.processCommand(fakeMessage);
                     break;
  
-                // ── POZO SEMANAL ──────────────────────────────
                 case 'potcontribute': {
                     const tipo = interaction.options.getString('tipo');
                     const valor = interaction.options.getString('valor');
@@ -1906,7 +1825,6 @@ client.on('interactionCreate', async (interaction) => {
                     await minigames.processCommand(fakeMessage);
                     break;
  
-                // ── AYUDA Y MISC ──────────────────────────────
                 case 'help':
                     fakeMessage.content = '>help';
                     await allCommands.processCommand(fakeMessage);
@@ -1974,7 +1892,6 @@ client.on('interactionCreate', async (interaction) => {
             let newNickname;
             let selectedType;
             
-            // ✅ INCREMENTAR CONTADOR EN LA BASE DE DATOS
             if (interaction.customId === 'select_pibe') {
                 const newCount = await economy.database.incrementCounter('pibe_counter');
                 newNickname = `Pibe ${newCount}`;
@@ -2013,7 +1930,6 @@ client.on('interactionCreate', async (interaction) => {
             }
         }
 
-        // Botones de búsqueda de música
         if (
             interaction.customId?.startsWith('msearch_') ||
             interaction.customId?.startsWith('mplay_') ||
@@ -2097,7 +2013,6 @@ client.on('interactionCreate', async (interaction) => {
                 return;
             }
 
-            // Procesar donación
             const result = await economy.processDonation(donorId, requesterId, donationAmount);
 
             if (!result.success) {
@@ -2120,7 +2035,7 @@ client.on('interactionCreate', async (interaction) => {
                 
         if (interaction.customId.startsWith('bj_')) {
             await minigames.handleBlackjackButtons(interaction);
-            return; // Importante: return para no continuar con otros botones
+            return;
         }
 
         if (interaction.customId === 'double_bet_race') {
@@ -2145,12 +2060,10 @@ client.on('interactionCreate', async (interaction) => {
 
         if (interaction.customId.startsWith('trade_accept_')) {
             try {
-                // Evitar spam
                 await interaction.deferReply({ ephemeral: true });
                 
                 const tradeId = interaction.customId.replace('trade_accept_', '');
                 
-                // Obtener trade de la DB
                 const tradeData = await trades.database.getTrade(tradeId);
                     
                 if (!tradeData) {
@@ -2158,29 +2071,24 @@ client.on('interactionCreate', async (interaction) => {
                     return;
                 }
                 
-                // Verificar que el usuario es parte del trade
                 if (interaction.user.id !== tradeData.initiator && interaction.user.id !== tradeData.target) {
                     await interaction.editReply({ content: '❌ No puedes participar en este intercambio.' });
                     return;
                 }
                 
-                // Crear objeto mensaje falso para usar la función existente
                 const fakeMessage = {
                     author: interaction.user,
                     channel: interaction.channel,
                     reply: async (content) => {
-                        // No hacer nada, usaremos editReply después
                     }
                 };
                 
-                // Usar la función de aceptar trade existente
                 const result = await trades.acceptTradeButton(interaction.user.id, tradeData);
                 
                 if (result.success) {
                     await interaction.editReply({ content: result.message });
                     
                     if (result.completed) {
-                        // Editar mensaje original para mostrar completado
                         const embed = new EmbedBuilder()
                             .setTitle('✅ Intercambio Completado')
                             .setDescription('¡El intercambio se ha completado exitosamente!')
@@ -2204,12 +2112,10 @@ client.on('interactionCreate', async (interaction) => {
         
         if (interaction.customId.startsWith('trade_cancel_')) {
             try {
-                // Defer la respuesta inmediatamente para evitar spam
                 await interaction.deferReply({ ephemeral: true });
                 
                 const tradeId = interaction.customId.replace('trade_cancel_', '');
                 
-                // Verificar que el trade existe y está activo
                 const tradeData = await trades.database.getTrade(tradeId);
                     
                 if (!tradeData) {
@@ -2217,19 +2123,15 @@ client.on('interactionCreate', async (interaction) => {
                     return;
                 }
                 
-                // Verificar que el usuario puede cancelar
                 if (interaction.user.id !== tradeData.initiator && interaction.user.id !== tradeData.target) {
                     await interaction.editReply({ content: '❌ No puedes cancelar este intercambio.' });
                     return;
                 }
                 
-                // Cancelar en la base de datos
                 await trades.cancelTradeInDb(tradeId, 'button_cancel');
                                   
-                // Responder exitosamente
                 await interaction.editReply({ content: '✅ Intercambio cancelado exitosamente.' });
                 
-                // Editar el mensaje original para mostrar que fue cancelado
                 try {
                     const embed = new EmbedBuilder()
                         .setTitle('❌ Intercambio Cancelado')
@@ -2239,7 +2141,7 @@ client.on('interactionCreate', async (interaction) => {
                     
                     await interaction.message.edit({ 
                         embeds: [embed], 
-                        components: [] // Quitar botones
+                        components: []
                     });
                 } catch (err) {
                     console.log('No se pudo editar el mensaje original');
@@ -2274,7 +2176,6 @@ client.on('interactionCreate', async (interaction) => {
                 const handString = player.hand.map((card, i) => 
                     `${i}: ${minigames.getCardString(card)}`).join('\n');
                     
-                // Confirmar en canal (ephemeral real porque es interaction)
                 await interaction.reply({
                     content: `🎴 **Tu mano:**\n\`\`\`${handString}\`\`\``, 
                     ephemeral: true 
@@ -2326,7 +2227,7 @@ client.on('interactionCreate', async (interaction) => {
             if (!interaction.replied && !interaction.deferred) {
                 await interaction.reply({
                     content: 'Hubo un error al procesar tu acción. Por favor contacta a mi creador (chasetodie10).',
-                    flags: 64 // ephemeral
+                    flags: 64
                 });
             }
         } catch (replyError) {
@@ -2350,27 +2251,23 @@ const userLastProcessed = new Map();
 const THROTTLE_TIME = 2000;
 
 async function processUserActivityOptimized(userId, message) {
-    // Throttling - evita procesamiento excesivo
     const now = Date.now();
     const lastTime = userLastProcessed.get(userId);
     
     if (lastTime && now - lastTime < THROTTLE_TIME) {
-        return; // Skip - ahorra RAM y CPU
+        return;
     }
     
     userLastProcessed.set(userId, now);
     
-    // 2. Procesamiento en paralelo (no secuencial)
     const mentionsCount = message.mentions.users.size;
     
     try {
-        // ✅ Ejecutar siempre las dos principales
         const [achievementsResult, messageResult] = await Promise.allSettled([
             achievements.checkAchievements(userId),
             missions.updateMissionProgress(userId, 'message', message.content)
         ]);
         
-        // ✅ Ejecutar menciones por separado si es necesario
         let mentionResult = { status: 'fulfilled', value: [] };
         if (mentionsCount > 0) {
             mentionResult = await Promise.allSettled([
@@ -2378,14 +2275,12 @@ async function processUserActivityOptimized(userId, message) {
             ]).then(results => results[0]);
         }
         
-        // Procesar solo resultados exitosos
         const newAchievements = achievementsResult.status === 'fulfilled' ? achievementsResult.value : [];
         const allMissions = [
             ...(messageResult.status === 'fulfilled' ? messageResult.value : []),
             ...(mentionResult.status === 'fulfilled' ? mentionResult.value : [])
         ];
         
-        // Notificaciones (sin await para no bloquear)
         if (newAchievements.length > 0) {
             achievements.notifyAchievements(message, newAchievements).catch(console.error);
         }
@@ -2399,7 +2294,6 @@ async function processUserActivityOptimized(userId, message) {
     }
 }
 
-// Limpieza automática
 setInterval(() => {
     const cutoff = Date.now() - THROTTLE_TIME * 2;
     for (const [userId, timestamp] of userLastProcessed.entries()) {
@@ -2408,6 +2302,13 @@ setInterval(() => {
         }
     }
 }, 60000);
+
+setInterval(() => {
+    const cutoff = Date.now() - STREAK_LOST_COOLDOWN * 2;
+    for (const [id, ts] of streakLostCooldown) {
+        if (ts < cutoff) streakLostCooldown.delete(id);
+    }
+}, 30 * 60 * 1000);
 
 const RUTA_COMMANDS_DATA = './commandsData.json';
 const COMANDOS_EXTRA = [];
@@ -2500,21 +2401,27 @@ client.on('messageCreate', async (message) => {
     });
 
     if (presenceResult?.streakLost) {
-        const lostEmbed = new EmbedBuilder()
-            .setColor('#ff4444')
-            .setTitle('💔 ¡Perdiste tu racha!')
-            .setDescription(
-                `No te conectaste por más de 48 horas y perdiste tu racha de **${presenceResult.streakLost} días**.\n\n` +
-                `*Vuelve mañana para empezar de nuevo desde 1.*`
-            )
-            .setFooter({ text: 'Conéctate cada día para mantener tu racha' })
-            .setTimestamp();
+        const lastNotified = streakLostCooldown.get(userId) || 0;
 
-        message.channel.send({
-            content: `<@${userId}>`,
-            embeds: [lostEmbed],
-            allowedMentions: { users: [userId] }
-        }).catch((err) => console.error('❌ Error enviando embed de racha perdida:', err));
+        if (Date.now() - lastNotified >= STREAK_LOST_COOLDOWN) {
+            streakLostCooldown.set(userId, Date.now());
+
+            const lostEmbed = new EmbedBuilder()
+                .setColor('#ff4444')
+                .setTitle('💔 ¡Perdiste tu racha!')
+                .setDescription(
+                    `No te conectaste por más de 48 horas y perdiste tu racha de **${presenceResult.streakLost} días**.\n\n` +
+                    `*Vuelve mañana para empezar de nuevo desde 1.*`
+                )
+                .setFooter({ text: 'Conéctate cada día para mantener tu racha' })
+                .setTimestamp();
+
+            message.channel.send({
+                content: `<@${userId}>`,
+                embeds: [lostEmbed],
+                allowedMentions: { users: [userId] }
+            }).catch((err) => console.error('❌ Error enviando embed de racha perdida:', err));
+        }
     }
 
     if (presenceResult?.milestone) {
@@ -2561,6 +2468,82 @@ client.on('messageCreate', async (message) => {
     checkMessageRate();
 
     if (message.content.startsWith('>')) {
+        if (message.content.toLowerCase() === '>debug') {
+            if (message.author.id !== '488110147265232898') {
+                return message.reply('❌ Solo mi creador puede usar este comando.').catch(() => {});
+            }
+
+            const embed = new EmbedBuilder()
+                .setTitle('🛠️ Estado del Bot (Debug)')
+                .setColor('#FFA500')
+                .setTimestamp();
+
+            const used = process.memoryUsage();
+            const heapUsedMB = Math.round(used.heapUsed / 1024 / 1024);
+            const uptime = process.uptime();
+            const hours = Math.floor(uptime / 3600);
+            const minutes = Math.floor((uptime % 3600) / 60);
+            
+            embed.addFields({ 
+                name: '📊 Info del Sistema', 
+                value: `🧠 RAM: **${heapUsedMB} MB**\n⏱️ Uptime: **${hours}h ${minutes}m**\n📡 Ping: **${client.ws.ping}ms**`, 
+                inline: false 
+            });
+
+            const players = [...music.kazagumo.players.values()];
+            let musicText = players.length === 0 ? 'Ningún reproductor activo.' : '';
+            players.forEach(p => {
+                const guild = client.guilds.cache.get(p.guildId);
+                musicText += `🎵 **${guild?.name || p.guildId}** — \`${p.queue.current?.title || 'Nada'}\`\n`;
+            });
+            embed.addFields({ name: `🎶 Música (${players.length})`, value: musicText.slice(0, 1024), inline: false });
+
+            const activeGames = minigames.activeGames;
+            let gamesText = activeGames.size === 0 ? 'Ningún juego en curso.' : '';
+            for (const [key, game] of activeGames.entries()) {
+                if (key.startsWith('uno_')) {
+                    gamesText += `🃏 **UNO** en <#${game.channelId}> (${game.players.length} jugadores)\n`;
+                } else if (key.startsWith('russian_')) {
+                    gamesText += `🔫 **Ruleta Rusa** en <#${game.channel_id}> (${game.players.length} jugadores)\n`;
+                } else if (key.startsWith('horses_')) {
+                    gamesText += `🐎 **Carrera de Caballos** en <#${game.channel_id}> (Fase: ${game.phase})\n`;
+                } else if (key.startsWith('trivia_comp_')) {
+                    gamesText += `🧠 **Trivia Multi** en <#${game.channelId}> (Fase: ${game.phase})\n`;
+                }
+            }
+            embed.addFields({ name: `🎮 Juegos Activos (${activeGames.size})`, value: gamesText.slice(0, 1024), inline: false });
+
+            const chatSessions = chatbot.conversationCache.size;
+            embed.addFields({ 
+                name: '🤖 Chat IA', 
+                value: `Usuarios con conversaciones en caché (últimos 30m): **${chatSessions}**`, 
+                inline: false 
+            });
+
+            try {
+                const [auctions] = await economy.database.pool.execute('SELECT COUNT(*) as count FROM auctions WHERE active = 1');
+                const [trades] = await economy.database.pool.execute("SELECT COUNT(*) as count FROM trades WHERE status = 'pending'");
+                const [contracts] = await economy.database.pool.execute('SELECT COUNT(*) as count FROM contracts WHERE active = 1');
+                
+                embed.addFields({ 
+                    name: '🔨 Actividad en Base de Datos', 
+                    value: `Subastas activas: **${auctions[0].count}**\nTrades pendientes: **${trades[0].count}**\nContratos de sicario: **${contracts[0].count}**`, 
+                    inline: false 
+                });
+            } catch (dbErr) {
+                embed.addFields({ name: '⚠️ Error DB', value: 'No se pudo consultar la base de datos.', inline: false });
+            }
+
+            const hayActividadPeligrosa = players.length > 0 || activeGames.size > 0;
+            if (hayActividadPeligrosa) {
+                embed.setFooter({ text: '⚠️ ADVERTENCIA: Hay actividad en curso. Reiniciar ahora podría interrumpir a los usuarios.' });
+            } else {
+                embed.setFooter({ text: '✅ Todo tranquilo. Es un buen momento para reiniciar.' });
+            }
+
+            return message.reply({ embeds: [embed] }).catch(() => {});
+        }
+
         if (esComandoMalEscrito(message.content)) {
             const msgRandom = MENSAJES_TIPEO[Math.floor(Math.random() * MENSAJES_TIPEO.length)];
             await message.reply(msgRandom).catch(() => {});
@@ -2583,10 +2566,9 @@ client.on('messageCreate', async (message) => {
         } catch (error) {
             console.error('❌ Error comando:', error.message);
         }
-        return; // Salir aquí para que no procese XP
+        return;
     }
     
-    // MODO EMERGENCIA - Solo comandos críticos
     if (CONFIG.EMERGENCY_MODE) {
         console.log('🚨 Modo emergencia - ignorando mensaje normal');
         
@@ -2607,7 +2589,6 @@ client.on('messageCreate', async (message) => {
     
     if (message.mentions.everyone) return;
 
-    // CHATBOT - Cuando mencionen al bot O le hagan reply a un mensaje suyo
     const esReplyAlBot = message.mentions.repliedUser?.id === message.client.user.id;
     if (message.mentions.has(message.client.user) || esReplyAlBot) {
         const processingMsg = await message.reply('⚙️ Pibot está pensando...');
@@ -2770,32 +2751,27 @@ ${error?.stack?.slice(0, 1900) || 'No stack'}
     }
 }
 
-// Manejo de errores
 client.on('error', (error) => {
     console.error('❌ Error del cliente:', error);
 });
 
-// PROCESADOR DE LOTES AUTOMÁTICO
 setInterval(() => {
     if (!CONFIG.EMERGENCY_MODE) {
         processBatch();
     }
 }, CONFIG.PROCESSING_INTERVAL);
 
-setInterval(() => guildLevels.cleanCooldowns(), 300000); // cada 5 min
+setInterval(() => guildLevels.cleanCooldowns(), 300000);
 
-// MONITOR DE SISTEMA MÁS FRECUENTE
 setInterval(() => {
     const used = process.memoryUsage();
     const heapUsedMB = Math.round(used.heapUsed / 1024 / 1024);
     
     console.log(`🔍 Memoria: ${heapUsedMB}MB | Cola: ${messageBatch.length} | Cache: ${userCooldowns.size} | Emergencia: ${CONFIG.EMERGENCY_MODE}`);
     
-    // Limpieza preventiva
     if (heapUsedMB > CONFIG.MEMORY_LIMIT * 0.8) {
         console.log('⚠️ Limpieza preventiva');
         
-        // Limpiar cache más agresivamente
         if (userCooldowns.size > CONFIG.MAX_CACHE_SIZE / 2) {
             const entries = Array.from(userCooldowns.entries());
             const recent = entries.slice(-CONFIG.MAX_CACHE_SIZE / 4);
@@ -2803,7 +2779,6 @@ setInterval(() => {
             recent.forEach(([id, time]) => userCooldowns.set(id, time));
         }
         
-        // Reducir cola
         if (messageBatch.length > CONFIG.BATCH_SIZE) {
             messageBatch.splice(0, messageBatch.length - CONFIG.BATCH_SIZE);
         }
@@ -2825,7 +2800,6 @@ process.on('uncaughtException', async (error) => {
     console.error(error);
     await sendCrashDM(error, 'UNCAUGHT_EXCEPTION');
 
-    // Intentar limpiar antes de morir
     aggressiveCleanup();
     
     setTimeout(() => {
