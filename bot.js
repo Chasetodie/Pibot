@@ -241,6 +241,11 @@ const PROCESSING_QUEUE = [];
 
 const streakLostCooldown = new Map();
 const STREAK_LOST_COOLDOWN = 6 * 60 * 60 * 1000;
+const STREAK_MSG_LIFETIME = 15 * 1000;
+
+function borrarDespues(mensaje, ms = STREAK_MSG_LIFETIME) {
+    setTimeout(() => mensaje.delete().catch(() => {}), ms);
+}
 
 const CONFIG = {
     XP_COOLDOWN: 3000,        
@@ -2420,7 +2425,9 @@ client.on('messageCreate', async (message) => {
                 content: `<@${userId}>`,
                 embeds: [lostEmbed],
                 allowedMentions: { users: [userId] }
-            }).catch((err) => console.error('❌ Error enviando embed de racha perdida:', err));
+            })
+                .then(borrarDespues)
+                .catch((err) => console.error('❌ Error enviando embed de racha perdida:', err));
         }
     }
 
@@ -2435,7 +2442,14 @@ client.on('messageCreate', async (message) => {
             )
             .setFooter({ text: 'Conéctate cada día para mantener tu racha' })
             .setTimestamp();
-        message.channel.send({ embeds: [streakEmbed] }).catch(() => {});
+            
+        message.channel.send({ 
+            content: `<@${userId}>`,
+            embeds: [streakEmbed],
+            allowedMentions: { users: [userId] }
+        })
+            .then(borrarDespues)
+            .catch(() => {});
     }
 
     const completedBooks = await economy.checkCompletedBooks(userId).catch(() => []);

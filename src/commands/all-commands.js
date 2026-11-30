@@ -2882,20 +2882,26 @@ if (cosmeticRole?.name) {
         const cargando = await message.reply('🎙️ Generando audio...');
 
         try {
-            const audioUrl = await this.tools.generateAudio(texto);
+            const audioUrl = await this.tools.generateAudio(texto, 30000, () => {
+                cargando.edit('⏳ Hay mucha demanda en la IA de voz. Estás en **lista de espera**, tu audio se generará en breve...').catch(() => {});
+            });
+
             if (!audioUrl) {
                 return cargando.edit('❌ No se pudo generar el audio, intenta de nuevo.');
             }
 
             const nombreArchivo = audioUrl.split('/').pop();
             const rutaLocal = path.join(__dirname, '..', '..', 'tts_output', nombreArchivo);
-
             const nombreVisible = this.tools.armarNombreVisible(texto);
 
             await message.channel.send({
-                files: [{ attachment: rutaLocal, name: nombreVisible }]
+                content: `<@${message.author.id}> ¡Aquí tienes tu audio! 🎙️`,
+                files: [{ attachment: rutaLocal, name: nombreVisible }],
+                allowedMentions: { users: [message.author.id] }
             });
-            await cargando.delete();
+            
+            await cargando.delete().catch(() => {});
+            
         } catch (err) {
             console.error('Error en comando >tts:', err.message);
             await cargando.edit('❌ Ocurrió un error generando el audio.');

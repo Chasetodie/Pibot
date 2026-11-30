@@ -20,3 +20,4 @@ onlycommandsnew.txt
 tts_output/
 test-onnx.js
 test-tts.js
+package-old.json

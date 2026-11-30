@@ -1,5 +1,4 @@
 const { MsEdgeTTS, OUTPUT_FORMAT } = require('msedge-tts');
-const { KittenTTS } = require('kitten-tts-js');
 const fs = require('fs/promises');
 const path = require('path');
 const DDG = require('duck-duck-scrape');
@@ -50,8 +49,8 @@ class ToolsSystem {
         this.audioCache = new Map();
         this.CACHE_TTL = 10 * 60 * 1000;
 
-        this.kittenTTS = null;
-        this.kittenLoading = false;
+        this.activeKittenRequests = 0;
+        this.kittenQueue = [];
     }
 
     get tools() {
@@ -130,26 +129,57 @@ class ToolsSystem {
         }
     }
 
-    async initKittenTTS() {
-        if (this.kittenTTS || this.kittenLoading) return;
-        this.kittenLoading = true;
+    async generarAudioKittenAPI(texto, onWait = null) {
+        if (this.activeKittenRequests >= 2) {
+            if (onWait) onWait();
+            await new Promise(resolve => this.kittenQueue.push(resolve));
+        }
+        
+        this.activeKittenRequests++;
+        
         try {
-            console.log('🐈 Inicializando KittenTTS (micro)...');
-            this.kittenTTS = await KittenTTS.create({
-                model: 'micro',
-                storageDirectory: '.cache/kittentts',
-                defaultVoice: 'bella'
+            const response = await fetch('https://api.kittenml.com/v1/audio/speech', {
+                method: 'POST',
+                headers: {
+                    'Authorization': `Bearer ${process.env.KITTENML_API_KEY}`,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    model: 'kitten-tts-2-latest',
+                    input: texto,
+                    voice: 'sofia_es',
+                    response_format: 'mp3'
+                })
             });
-            console.log('✅ KittenTTS listo y cargado.');
-        } catch (err) {
-            console.error('❌ Error inicializando KittenTTS:', err);
-            this.kittenTTS = null;
+
+            if (!response.ok) {
+                if (response.status === 429) {
+                    console.log('⚠️ KittenML API ocupada (429). Esperando...');
+                    if (onWait) onWait();
+                    const retryAfter = parseInt(response.headers.get('Retry-After') || '5', 10) * 1000;
+                    await new Promise(r => setTimeout(r, retryAfter));
+                    return this.generarAudioKittenAPI(texto, null); 
+                }
+                
+                const errorBody = await response.text();
+                throw new Error(`API Error ${response.status}: ${errorBody}`);
+            }
+
+            const arrayBuffer = await response.arrayBuffer();
+            return Buffer.from(arrayBuffer);
+        } catch (error) {
+            console.error('❌ Error con KittenML API:', error.message);
+            return null;
         } finally {
-            this.kittenLoading = false;
+            this.activeKittenRequests--;
+            if (this.kittenQueue.length > 0) {
+                const next = this.kittenQueue.shift();
+                next();
+            }
         }
     }
 
-    async generateAudio(text, timeoutMs = 30000) {
+    async generateAudio(text, timeoutMs = 30000, onWait = null) {
         const cached = this.audioCache.get(text);
         if (cached && cached.expira > Date.now()) {
             const archivoCache = path.join(TTS_OUTPUT_DIR, cached.url.split('/').pop());
@@ -157,17 +187,17 @@ class ToolsSystem {
             this.audioCache.delete(text);
         }
 
-        await this.initKittenTTS();
-        if (this.kittenTTS) {
-            try {
-                console.log('🎙️ Generando audio con KittenTTS...');
-                const result = await this.kittenTTS.generate(text, { voice: 'bella' });
-                const audioBuffer = Buffer.from(result.wavData());
+/*        console.log('🎙️ Intentando generar audio con KittenML API...');
+        const audioBufferKitten = await this.generarAudioKittenAPI(text, onWait);
 
+        if (audioBufferKitten) {
+            console.log('✅ Audio generado con KittenML. Guardando archivo...');
+            try {
                 await fs.mkdir(TTS_OUTPUT_DIR, { recursive: true });
-                const fileName = `tts_${Date.now()}_${Math.floor(Math.random() * 1000)}.wav`;
+                // Como la API devuelve MP3 por defecto en este ejemplo
+                const fileName = `tts_${Date.now()}_${Math.floor(Math.random() * 1000)}.mp3`;
                 const filePath = path.join(TTS_OUTPUT_DIR, fileName);
-                await fs.writeFile(filePath, audioBuffer);
+                await fs.writeFile(filePath, audioBufferKitten);
 
                 const dominio = process.env.NGROK_DOMAIN
                     ? (process.env.NGROK_DOMAIN.startsWith('http') ? process.env.NGROK_DOMAIN : `https://${process.env.NGROK_DOMAIN}`)
@@ -177,12 +207,13 @@ class ToolsSystem {
                 this.audioCache.set(text, { url, expira: Date.now() + this.CACHE_TTL });
                 setTimeout(() => fs.unlink(filePath).catch(() => {}), 120000);
                 return url;
-
-            } catch (kittenError) {
-                console.error('❌ Falló KittenTTS, usando msedge-tts de respaldo:', kittenError.message);
+            } catch (err) {
+                console.error('❌ Error guardando audio de KittenML:', err.message);
+                // Si falla el guardado, caemos al fallback
             }
-        }
+        }*/
 
+        console.log('🔄 Usando msedge-tts como respaldo...');
         let audioBuffer = null;
         for (let intento = 1; intento <= 2 && !audioBuffer; intento++) {
             try {
@@ -344,11 +375,7 @@ class ToolsSystem {
                 if (urlValida) {
                     console.log(`[Búsqueda Profunda] 📄 Leyendo artículo: ${urlValida}`);
                     
-                    if (!resArticulo.ok || !articuloLimpio) {
-                        console.log(`[Búsqueda Profunda] ❌ No se pudo leer el artículo. Usando texto de búsqueda.`);
-                        let textoLimpio = texto.replace(/!\[.*?\]\(.*?\)/g, '').replace(/\[(.*?)\]\(.*?\)/g, '$1').replace(/https?:\/\/[^\s]+/g, '').trim();
-                        return textoLimpio.slice(0, 1500);
-                    }
+                    articuloUrl = urlValida;
                 } else {
                     console.log(`[Búsqueda Profunda] ⚠️ No se encontraron artículos válidos. Usando texto de búsqueda.`);
                     let textoLimpio = texto.replace(/!\[.*?\]\(.*?\)/g, '').replace(/\[(.*?)\]\(.*?\)/g, '$1').replace(/https?:\/\/[^\s]+/g, '').trim();
