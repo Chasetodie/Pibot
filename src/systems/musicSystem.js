@@ -216,6 +216,7 @@ class MusicSystem {
         this.setupEventListeners();
         this.setupFailover();
         this.setupNodeWatchdog(nodes);
+        this.startNodeHealthCheck();
     }
 
     setupEventListeners() {
@@ -364,6 +365,36 @@ class MusicSystem {
         ]);
     }
 
+    markNodeStale(nodeName) {
+        this.failedNodes.add(nodeName);
+        const node = this.kazagumo.shoukaku.nodes.get(nodeName);
+        if (!node) return;
+        console.warn(`[Music] Nodo ${nodeName} con sesión inválida. Forzando reconexión...`);
+        try {
+            node.disconnect(4000, 'stale session');
+        } catch (e) {
+            console.error(`[Music] No se pudo reconectar ${nodeName}:`, e?.message || e);
+        }
+    }
+
+    startNodeHealthCheck() {
+        setInterval(async () => {
+            if (!this.client.isReady()) return;
+            for (const [name, node] of this.kazagumo.shoukaku.nodes) {
+                const isConnected = node.state === 1 || node.state === 'CONNECTED';
+                if (!isConnected || this.failedNodes.has(name)) continue;
+                try {
+                    await node.rest.getPlayers();
+                } catch (err) {
+                    if (err?.status === 404) {
+                        console.warn(`[Health] Nodo ${name} con sesión inválida (404).`);
+                        this.markNodeStale(name);
+                    }
+                }
+            }
+        }, 60000);
+    }
+
     getBestNode() {
         for (const [name, node] of this.kazagumo.shoukaku.nodes) {
             if (name === this.metadataNode) continue;
@@ -447,6 +478,7 @@ class MusicSystem {
                 if (queue.length) newPlayer.queue.add(queue);
             } catch (e) {
                 console.error('[Failover] Error moviendo la canción a otro nodo:', e?.message || e);
+                if (e?.status === 404) this.markNodeStale(nextNode);
                 this.failover.delete(guildId);
                 try {
                     const backup = await this.kazagumo.createPlayer({
@@ -475,6 +507,58 @@ class MusicSystem {
                 }
             }
         });
+    }
+
+    async relocatePlayer(player, textId, voiceId) {
+        const guildId = player.guildId;
+
+        if (this.failingOver.has(guildId)) {
+            for (let i = 0; i < 20 && this.failingOver.has(guildId); i++) {
+                await new Promise(r => setTimeout(r, 500));
+            }
+            return this.kazagumo.getPlayer(guildId) || null;
+        }
+
+        const oldNode = player.shoukaku?.node?.name;
+        const targetNode = this.getPlayableNodes(oldNode)[0];
+        if (!targetNode) return null;
+
+        this.failingOver.add(guildId);
+        const current = player.queue.current;
+        const queue = [...player.queue];
+        const saved = {
+            position: player.position || 0,
+            volume: player.volume,
+            loop: player.loop,
+            paused: player.paused,
+            textId: player.textId || textId,
+            voiceId: player.voiceId || voiceId,
+            shardId: this.client.guilds.cache.get(guildId)?.shardId || 0
+        };
+
+        try {
+            console.log(`[Music] Moviendo player ${oldNode} -> ${targetNode} (nodo caído)`);
+            await this.forceDestroyPlayer(guildId);
+
+            const newPlayer = await this.kazagumo.createPlayer({
+                guildId,
+                textId: saved.textId,
+                voiceId: saved.voiceId,
+                shardId: saved.shardId,
+                nodeName: targetNode
+            });
+            await newPlayer.setVolume(saved.volume).catch(() => {});
+            newPlayer.setLoop(saved.loop);
+            if (current) await newPlayer.play(current, { replaceCurrent: true, position: saved.position, paused: saved.paused });
+            if (queue.length) newPlayer.queue.add(queue);
+            return newPlayer;
+        } catch (e) {
+            console.error('[Music] No se pudo mover el player:', e?.message || e);
+            if (e?.status === 404) this.markNodeStale?.(targetNode);
+            return null;
+        } finally {
+            this.failingOver.delete(guildId);
+        }
     }
 
     getPlayableNodes(excludeName) {
@@ -571,6 +655,7 @@ class MusicSystem {
                     console.warn(`[Music] ${nodeName} no pudo reproducir, probando otro nodo...`);
                 } catch (err) {
                     console.error(`[Music] Falló en ${nodeName}:`, err?.message || err);
+                    if (err?.status === 404) this.markNodeStale(nodeName);
                 }
                 await this.kazagumo.getPlayer(guild.id)?.destroy().catch(() => {});
             }
@@ -640,11 +725,23 @@ class MusicSystem {
 
         try {
             let player = this.kazagumo.getPlayer(guild.id);
-            
-            if (player && !this.kazagumo.shoukaku.nodes.get(player.shoukaku?.node?.name)) {
-                console.log(`[Music] Player zombi detectado en ${guild.id}. Destruyendo...`);
-                await this.forceDestroyPlayer(guild.id);
-                player = null;
+            let skipAutoPlay = false;
+
+            if (player) {
+                const playerNode = this.kazagumo.shoukaku.nodes.get(player.shoukaku?.node?.name);
+                const playerNodeUp = playerNode && (playerNode.state === 1 || playerNode.state === 'CONNECTED');
+                if (!playerNodeUp) {
+                    console.log(`[Music] Player en nodo caído detectado en ${guild.id}. Moviéndolo...`);
+                    const moved = await this.relocatePlayer(player, channel.id, voiceChannel.id);
+                    if (moved) {
+                        player = moved;
+                        skipAutoPlay = !!moved.queue.current;
+                    } else {
+                        console.log(`[Music] No se pudo mover el player de ${guild.id}. Destruyendo...`);
+                        await this.forceDestroyPlayer(guild.id);
+                        player = null;
+                    }
+                }
             }
 
             if (!player) {
@@ -658,8 +755,8 @@ class MusicSystem {
                 }
 
                 for (let attempt = 1; attempt <= 3; attempt++) {
+                    const finalNode = this.getBestNode();
                     try {
-                        const finalNode = bestNode || this.getBestNode();
                         console.log(`[Music] Creando player en nodo: ${finalNode || 'Automático'}`);
                         
                         const options = {
@@ -674,8 +771,9 @@ class MusicSystem {
                         player = await this.kazagumo.createPlayer(options);
                         break;
                     } catch (err) {
-                        console.error(`[play] createPlayer falló (intento ${attempt}):`, err?.status, err?.message);
-                        try { await this.kazagumo.getPlayer(guild.id)?.destroy(); } catch {}
+                        console.error(`[play] createPlayer falló (intento ${attempt}) en ${finalNode}:`, err?.status, err?.message);
+                        if (finalNode && (err?.status === 404 || /session not found/i.test(err?.message || ''))) this.markNodeStale(finalNode);
+                        await this.forceDestroyPlayer(guild.id);
                         if (attempt === 3) throw err;
                         await new Promise(r => setTimeout(r, 2000));
                     }
@@ -719,7 +817,7 @@ class MusicSystem {
                 });
             }
 
-            if (!player.playing && !player.paused) {
+            if (!skipAutoPlay && !player.playing && !player.paused) {
                 try {
                     await player.play();
                 } catch (e) {
@@ -772,8 +870,6 @@ class MusicSystem {
                 ...tracks.slice(4).map((_, i) => new ButtonBuilder().setCustomId(`msearch_${i + 4}_${message.author.id}_${guild.id}`).setLabel(`${i + 5}`).setStyle(ButtonStyle.Primary)),
                 new ButtonBuilder().setCustomId(`msearch_cancel_${message.author.id}_${guild.id}`).setLabel('❌ Cancelar').setStyle(ButtonStyle.Danger)
             ]);
-
-            const searchMsg = await loadingMsg.edit({ content: '', embeds: [embed], components: [row1, row2] });
 
             this.searchSessions.set(`${message.author.id}_${guild.id}`, {
                 tracks, member, channel, guild, author, engine, embed, row1, row2, timestamp: Date.now()
@@ -1055,13 +1151,15 @@ class MusicSystem {
         if (!player) return message.reply('❌ No hay música reproduciéndose.');
         if (!member.voice.channel) return message.reply('❌ Debes estar en un canal de voz.');
 
-        const amount = parseInt(args[2]) || 1;
+        const amount = Math.max(1, parseInt(args[2]) || 1);
         const currentTrack = player.queue.current;
+        if (!currentTrack) return message.reply('❌ No hay ninguna canción sonando ahora mismo.');
 
         if (currentTrack.requester?.id === member.id || member.permissions.has('MoveMembers')) {
-            for (let i = 0; i < amount - 1; i++) player.queue.splice(0, 1);
+            const extra = Math.min(amount - 1, player.queue.size);
+            for (let i = 0; i < extra; i++) player.queue.splice(0, 1);
             player.skip();
-            return message.reply({ embeds: [new EmbedBuilder().setTitle('⏭️ Saltada').setDescription(`Se saltaron ${amount} canciones.`).setColor('#FFA500')] });
+            return message.reply({ embeds: [new EmbedBuilder().setTitle('⏭️ Saltada').setDescription(`Se saltaron ${extra + 1} canciones.`).setColor('#FFA500')] });
         }
 
         const membersInVC = member.voice.channel.members.filter(m => !m.user.bot).size;
@@ -1239,6 +1337,7 @@ class MusicSystem {
 
                 try {
                     let raw = String(node?.url || '');
+                    const isSecure = /^(wss|https):\/\//i.test(raw);
                     raw = raw.replace(/^(wss?|https?):\/\//i, '');
                     raw = raw.replace(/\/v4\/websocket\/?$/i, '');
                     raw = raw.replace(/\/+$/, '');
@@ -1246,7 +1345,7 @@ class MusicSystem {
 
                     const portMatch = raw.match(/:(\d+)$/);
                     const port = portMatch ? parseInt(portMatch[1]) : null;
-                    const useHttps = !!node.secure || port === 443;
+                    const useHttps = isSecure || port === 443;
                     let hostPort = raw;
                     if (useHttps && port === 443) hostPort = raw.replace(/:443$/, '');
 
@@ -1519,12 +1618,13 @@ class MusicSystem {
                 if (!song.plainLyrics && !song.syncedLyrics) continue;
 
                 let puntaje = 0;
-                const titulo = (song.trackName || '').toLowerCase();
-                const artista = (song.artistName || '').toLowerCase();
+                const titulo = (song.trackName || '').toLowerCase().trim();
+                const artista = (song.artistName || '').toLowerCase().trim();
+                if (!titulo) continue;
 
                 if (titulo === queryLower || queryLower === `${artista} - ${titulo}`) puntaje += 100;
                 else if (queryLower.includes(titulo) || titulo.includes(queryLower)) puntaje += 50;
-                if (queryLower.includes(artista) || artista.includes(queryLower)) puntaje += 30;
+                if (artista && (queryLower.includes(artista) || artista.includes(queryLower))) puntaje += 30;
 
                 const palabrasQuery = queryLower.split(' ').filter(p => p.length > 2);
                 const textoCancion = `${titulo} ${artista}`;
