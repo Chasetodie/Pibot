@@ -16,7 +16,9 @@ class MusicSystem {
         this.spotifySearchSessions = new Map();
         this.queuePages = new Map();
         this.lyricsPages = new Map();
+        this.lyricsSearchSessions = new Map();
         this.failedNodesSince = new Map();
+        this.nodePenalty = new Map();
 
         this.initialize();
 
@@ -35,6 +37,10 @@ class MusicSystem {
 
             for (const [key, session] of this.lyricsPages.entries()) {
                 if (now - session.timestamp > 600000) this.lyricsPages.delete(key);
+            }
+
+            for (const [key, session] of this.lyricsSearchSessions.entries()) {
+                if (now - session.timestamp > 600000) this.lyricsSearchSessions.delete(key);
             }
         }, 60000);
     }
@@ -132,7 +138,7 @@ class MusicSystem {
             },
             new Connectors.DiscordJS(this.client),
             nodes,
-            { moveOnDisconnect: false, resumeByLibrary: false, reconnectTries: 5, reconnectInterval: 5 }
+            { moveOnDisconnect: false, resumeByLibrary: false, reconnectTries: 5, reconnectInterval: 5, restTimeout: 15 }
         );
 
         this.client.kazagumo = this.kazagumo;
@@ -217,6 +223,8 @@ class MusicSystem {
         this.setupFailover();
         this.setupNodeWatchdog(nodes);
         this.startNodeHealthCheck();
+        this.setupRestErrorGuard();
+        this.startStallDetector();
     }
 
     setupEventListeners() {
@@ -396,14 +404,7 @@ class MusicSystem {
     }
 
     getBestNode() {
-        for (const [name, node] of this.kazagumo.shoukaku.nodes) {
-            if (name === this.metadataNode) continue;
-            const isConnected = node.state === 1 || node.state === 'CONNECTED';
-            if (isConnected && !this.failedNodes.has(name)) {
-                return name;
-            }
-        }
-        return undefined;
+        return this.getPlayableNodes()[0];
     }
 
     getSpotifyNodeCandidates() {
@@ -478,7 +479,7 @@ class MusicSystem {
                 if (queue.length) newPlayer.queue.add(queue);
             } catch (e) {
                 console.error('[Failover] Error moviendo la canción a otro nodo:', e?.message || e);
-                if (e?.status === 404) this.markNodeStale(nextNode);
+                this.reportNodeError(nextNode, e);
                 this.failover.delete(guildId);
                 try {
                     const backup = await this.kazagumo.createPlayer({
@@ -509,7 +510,100 @@ class MusicSystem {
         });
     }
 
-    async relocatePlayer(player, textId, voiceId) {
+    async skipPlayer(player, waitMs = 4000) {
+        const guildId = player.guildId;
+        const nodeName = player.shoukaku?.node?.name;
+        const prevLoop = player.loop;
+        if (prevLoop === 'track') player.setLoop('none'); // con loop de canción, Kazagumo la repetiría en vez de saltarla
+
+        const waitEnd = () => new Promise((resolve) => {
+            const onEnd = (p) => { if (p.guildId === guildId) finish(true); };
+            const finish = (ok) => {
+                clearTimeout(timer);
+                this.kazagumo.off('playerEnd', onEnd);
+                resolve(ok);
+            };
+            const timer = setTimeout(() => finish(false), waitMs);
+            this.kazagumo.on('playerEnd', onEnd);
+        });
+
+        try {
+            const ended = waitEnd();
+            let restOk = true;
+            try {
+                await player.shoukaku.stopTrack();
+            } catch (e) {
+                restOk = false;
+                console.warn(`[Skip] stopTrack falló en ${nodeName}:`, e?.message || e);
+                this.reportNodeError(nodeName, e);
+            }
+            if (restOk && await ended) return true;
+
+            console.warn(`[Skip] ${nodeName} no confirmó el salto. Moviendo el reproductor sin la canción actual...`);
+            if (nodeName) this.penalizeNode(nodeName);
+            const moved = await this.relocatePlayer(player, player.textId, player.voiceId, { skipCurrent: true });
+            return !!moved;
+        } finally {
+            if (prevLoop === 'track') this.kazagumo.getPlayer(guildId)?.setLoop('track');
+        }
+    }
+
+    startStallDetector() {
+        this.stallInfo = new Map();
+        setInterval(() => {
+            if (!this.client.isReady()) return;
+            const now = Date.now();
+            for (const player of this.kazagumo.players.values()) {
+                const guildId = player.guildId;
+                const current = player.queue.current;
+                if (!current || player.paused || this.failingOver.has(guildId)) {
+                    this.stallInfo.delete(guildId);
+                    continue;
+                }
+
+                const key = `${current.identifier}|${current.title}`;
+                const pos = player.position || 0;
+                const info = this.stallInfo.get(guildId);
+                if (!info || info.key !== key || info.pos !== pos) {
+                    this.stallInfo.set(guildId, { key, pos, since: now });
+                    continue;
+                }
+
+                if (now - info.since >= 25000) {
+                    const nodeName = player.shoukaku?.node?.name;
+                    console.warn(`[Stall] "${current.title}" sin avance hace ${Math.round((now - info.since) / 1000)}s en ${nodeName} (pos ${pos}ms). Moviendo a otro nodo...`);
+                    this.stallInfo.delete(guildId);
+                    if (nodeName) this.penalizeNode(nodeName);
+                    this.kazagumo.emit('playerException', player, { exception: { message: 'La canción no avanza (el nodo no responde)' } });
+                }
+            }
+        }, 5000);
+    }
+
+    parseSpotifyUrl(text) {
+        const m = /^https?:\/\/open\.spotify\.com\/(?:intl-[a-z-]+\/)?(track|album|playlist)\/([A-Za-z0-9]+)/i.exec(String(text || '').trim());
+        return m ? { type: m[1].toLowerCase(), id: m[2] } : null;
+    }
+
+    async resolveSpotifyTrack(url, requester) {
+        const meta = this.kazagumo.shoukaku.nodes.get(this.metadataNode);
+        const up = meta && (meta.state === 1 || meta.state === 'CONNECTED');
+        if (!up) throw new Error('El nodo de Spotify no está disponible');
+        const res = await this.searchWithTimeout(url, { requester, nodeName: this.metadataNode }, 8000);
+        return res?.tracks?.[0] || null;
+    }
+
+    async mirrorFromSpotify(spTrack, requester) {
+        const mirror = await this.findBestMirror(spTrack, requester);
+        if (!mirror) return null;
+        mirror.title = spTrack.title || mirror.title;
+        mirror.author = spTrack.author || mirror.author;
+        mirror.thumbnail = spTrack.thumbnail || mirror.thumbnail;
+        mirror.spotifyUri = spTrack.uri;
+        return mirror;
+    }
+
+    async relocatePlayer(player, textId, voiceId, { skipCurrent = false } = {}) {
         const guildId = player.guildId;
 
         if (this.failingOver.has(guildId)) {
@@ -524,10 +618,10 @@ class MusicSystem {
         if (!targetNode) return null;
 
         this.failingOver.add(guildId);
-        const current = player.queue.current;
         const queue = [...player.queue];
+        const current = skipCurrent ? (queue.shift() || null) : player.queue.current;
         const saved = {
-            position: player.position || 0,
+            position: skipCurrent ? 0 : (player.position || 0),
             volume: player.volume,
             loop: player.loop,
             paused: player.paused,
@@ -554,21 +648,159 @@ class MusicSystem {
             return newPlayer;
         } catch (e) {
             console.error('[Music] No se pudo mover el player:', e?.message || e);
-            if (e?.status === 404) this.markNodeStale?.(targetNode);
+            this.reportNodeError(targetNode, e);
             return null;
         } finally {
             this.failingOver.delete(guildId);
         }
     }
 
+    scoreMirror(selected, t) {
+        const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        const has = (text, word) => new RegExp(`(^|[^a-z0-9])${word}([^a-z0-9]|$)`).test(text);
+
+        const title = norm(t.title);
+        const author = norm(t.author);
+        const wantTitle = norm(selected.title);
+        const wantArtist = norm(String(selected.author || '').split(/[,&]/)[0]).trim();
+
+        let score = 0;
+        if (selected.length && t.length) {
+            const diff = Math.abs(t.length - selected.length);
+            if (diff <= 3000) score += 60;
+            else if (diff <= 8000) score += 35;
+            else if (diff <= 15000) score += 10;
+            else score -= 40;
+        }
+        if (wantTitle && title.includes(wantTitle)) score += 20;
+        if (wantArtist && (title.includes(wantArtist) || author.includes(wantArtist))) score += 15;
+        if (author.endsWith('- topic')) score += 10;
+
+        for (const word of ['live', 'en vivo', 'cover', 'karaoke', 'instrumental', 'remix', 'slowed', 'sped up', 'reverb', '8d', 'nightcore']) {
+            if (has(title, word) && !has(wantTitle, word)) score -= 30;
+        }
+        if (t.isStream) score -= 100;
+        return score;
+    }
+
+    async findBestMirror(selected, requester) {
+        const artist = String(selected.author || '').split(/[,&]/)[0].trim();
+        const query = `${selected.title} ${artist}`.trim();
+
+        let best = null;
+        let bestScore = -Infinity;
+
+        for (const engine of ['youtube_music', 'youtube', 'soundcloud']) {
+            try {
+                const res = await this.searchAcrossNodes(query, { requester, engine }, { maxNodes: 2, timeoutMs: 6000 });
+                for (const t of (res?.tracks || []).slice(0, 6)) {
+                    const score = this.scoreMirror(selected, t);
+                    if (score > bestScore) { best = t; bestScore = score; }
+                }
+                if (best && bestScore >= 60) break;
+            } catch (e) {
+                console.warn(`[Mirror] ${engine} falló:`, e?.message || e);
+            }
+        }
+
+        if (best) console.log(`[Mirror] "${selected.title}" -> "${best.title}" (${best.sourceName || '?'}, score ${bestScore})`);
+        return best;
+    }
+
+    isNodePenalized(name) {
+        const until = this.nodePenalty.get(name);
+        if (!until) return false;
+        if (Date.now() >= until) {
+            this.nodePenalty.delete(name);
+            return false;
+        }
+        return true;
+    }
+
+    penalizeNode(name, ms = 2 * 60 * 1000) {
+        const until = Date.now() + ms;
+        if ((this.nodePenalty.get(name) || 0) >= until) return;
+        this.nodePenalty.set(name, until);
+        console.warn(`[Music] Nodo ${name} penalizado ${Math.round(ms / 1000)}s por errores`);
+    }
+
+    nodeFromRestError(err) {
+        const m = /\/sessions\/([^/]+)\//.exec(String(err?.path || ''));
+        if (!m) return undefined;
+        for (const [name, node] of this.kazagumo.shoukaku.nodes) {
+            if (node.sessionId === m[1]) return name;
+        }
+        return undefined;
+    }
+
+    reportNodeError(nodeName, err) {
+        const name = nodeName || this.nodeFromRestError(err);
+        if (!name) return;
+        const status = err?.status;
+        const msg = String(err?.message || '');
+
+        if (status === 404 || /session not found/i.test(msg)) return this.markNodeStale(name);
+        if (status >= 500 || err?.name === 'AbortError' || /unexpected error response|timeout|fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT/i.test(msg)) {
+            this.penalizeNode(name);
+        }
+    }
+
+    setupRestErrorGuard() {
+        process.prependListener('unhandledRejection', (reason) => {
+            if (!reason || reason.name !== 'RestError') return;
+            reason.musicHandled = true;
+
+            const guildId = /\/players\/(\d+)/.exec(String(reason.path || ''))?.[1];
+            const nodeName = this.nodeFromRestError(reason);
+            console.warn(`[RestError] status=${reason.status} nodo=${nodeName || '?'} guild=${guildId || '?'}: ${reason.message}`);
+
+            if (nodeName) this.reportNodeError(nodeName, reason);
+
+            const player = guildId ? this.kazagumo.getPlayer(guildId) : null;
+            if (player && nodeName && player.shoukaku?.node?.name === nodeName && !this.failingOver.has(guildId)) {
+                this.kazagumo.emit('playerException', player, { exception: { message: `RestError ${reason.status}` } });
+            }
+        });
+    }
+
+    async searchAcrossNodes(query, options = {}, { maxNodes = 3, timeoutMs = 7000 } = {}) {
+        const candidates = this.getPlayableNodes().slice(0, maxNodes);
+        if (!candidates.length) throw new Error('No hay nodos disponibles');
+
+        const misses = [];
+        let lastEmpty = null;
+        let lastError = null;
+
+        for (const nodeName of candidates) {
+            try {
+                const res = await this.searchWithTimeout(query, { ...options, nodeName }, timeoutMs);
+                if (res && res.tracks && res.tracks.length) {
+                    misses.forEach(n => this.penalizeNode(n, 60 * 1000));
+                    return res;
+                }
+                lastEmpty = res;
+                misses.push(nodeName);
+            } catch (err) {
+                lastError = err;
+                misses.push(nodeName);
+                this.reportNodeError(nodeName, err);
+            }
+        }
+
+        if (lastEmpty) return lastEmpty;
+        throw lastError || new Error('Sin resultados');
+    }
+
     getPlayableNodes(excludeName) {
-        const names = [];
+        const healthy = [];
+        const penalized = [];
         for (const [name, node] of this.kazagumo.shoukaku.nodes) {
             if (name === this.metadataNode || name === excludeName) continue;
             const isConnected = node.state === 1 || node.state === 'CONNECTED';
-            if (isConnected && !this.failedNodes.has(name)) names.push(name);
+            if (!isConnected || this.failedNodes.has(name)) continue;
+            (this.isNodePenalized(name) ? penalized : healthy).push(name);
         }
-        return names;
+        return [...healthy, ...penalized];
     }
 
     waitForPlayback(guildId, timeoutMs = 8000) {
@@ -602,7 +834,16 @@ class MusicSystem {
             return message.reply(forceDifferent ? '❌ No hay otro nodo disponible ahora mismo.' : '❌ No hay nodos disponibles ahora mismo.');
         }
 
-        const loading = await message.reply('🔄 Reiniciando el reproductor...');
+        if (this.failingOver.has(guild.id)) return message.reply('⏳ Ya se está moviendo el reproductor. Espera unos segundos.');
+        this.failingOver.add(guild.id);
+
+        let loading;
+        try {
+            loading = await message.reply('🔄 Reiniciando el reproductor...');
+        } catch (e) {
+            this.failingOver.delete(guild.id);
+            throw e;
+        }
 
         const current = player.queue.current;
         const queue = [...player.queue];
@@ -627,10 +868,8 @@ class MusicSystem {
             return p;
         };
 
-        this.failingOver.add(guild.id);
-
         try {
-            await player.destroy();
+            await this.forceDestroyPlayer(guild.id);
 
             for (const nodeName of candidates) {
                 try {
@@ -655,7 +894,7 @@ class MusicSystem {
                     console.warn(`[Music] ${nodeName} no pudo reproducir, probando otro nodo...`);
                 } catch (err) {
                     console.error(`[Music] Falló en ${nodeName}:`, err?.message || err);
-                    if (err?.status === 404) this.markNodeStale(nodeName);
+                    this.reportNodeError(nodeName, err);
                 }
                 await this.kazagumo.getPlayer(guild.id)?.destroy().catch(() => {});
             }
@@ -710,6 +949,7 @@ class MusicSystem {
                 }
             } catch (error) {
                 console.error('Error en comando de música:', error);
+                this.reportNodeError(null, error);
                 await message.reply('❌ Ocurrió un error ejecutando el comando de música.').catch(() => {});
             }
         }
@@ -772,7 +1012,7 @@ class MusicSystem {
                         break;
                     } catch (err) {
                         console.error(`[play] createPlayer falló (intento ${attempt}) en ${finalNode}:`, err?.status, err?.message);
-                        if (finalNode && (err?.status === 404 || /session not found/i.test(err?.message || ''))) this.markNodeStale(finalNode);
+                        if (finalNode) this.reportNodeError(finalNode, err);
                         await this.forceDestroyPlayer(guild.id);
                         if (attempt === 3) throw err;
                         await new Promise(r => setTimeout(r, 2000));
@@ -783,19 +1023,23 @@ class MusicSystem {
             this.clearPlayerTimeout(guild.id);
 
             let result;
-            for (let attempt = 1; attempt <= 3; attempt++) {
-                try {
-                    const bestNode = this.getBestNode();                    
-                    const searchOpts = { requester: author };
-                    if (bestNode) searchOpts.nodeName = bestNode;
-
-                    result = await this.searchWithTimeout(query, searchOpts);
-                    break;
-                } catch (err) {
-                    console.error(`[play] Búsqueda falló (intento ${attempt}):`, err.message);
-                    if (attempt === 3) throw err;
-                    await new Promise(r => setTimeout(r, 1000 * attempt));
+            const spotifyLink = this.parseSpotifyUrl(query);
+            if (spotifyLink) {
+                if (spotifyLink.type !== 'track') {
+                    return loadingMsg.edit('❌ Por ahora solo puedo reproducir enlaces de **canciones** de Spotify (no álbumes ni playlists).');
                 }
+                let spTrack;
+                try {
+                    spTrack = await this.resolveSpotifyTrack(query, author);
+                } catch (e) {
+                    console.warn('[Spotify] No se pudo resolver el enlace:', e?.message || e);
+                    return loadingMsg.edit('❌ No pude consultar Spotify ahora mismo. Intenta de nuevo en unos segundos.');
+                }
+                if (!spTrack) return loadingMsg.edit('❌ No pude leer ese enlace de Spotify.');
+                const mirror = await this.mirrorFromSpotify(spTrack, author);
+                result = { type: 'TRACK', tracks: mirror ? [mirror] : [] };
+            } else {
+                result = await this.searchAcrossNodes(query, { requester: author });
             }
 
             if (!result || !result.tracks.length) return loadingMsg.edit('❌ No se encontraron resultados.');
@@ -838,22 +1082,8 @@ class MusicSystem {
         const loadingMsg = await message.reply(`🔍 Buscando **${query}**...`);
 
         try {
-            let result;
-            for (let attempt = 1; attempt <= 3; attempt++) {
-                try {
-                    const bestNode = this.getBestNode();                    
-                    console.log(`[Music] >m ytsearch intentando usar el nodo: ${bestNode || 'Automático'}`);
-                    const searchOpts = { requester: author, engine };
-                    if (bestNode) searchOpts.nodeName = bestNode;
-                    
-                    result = await this.searchWithTimeout(query, searchOpts);
-                    break;
-                } catch (err) {
-                    console.error(`[${engine}] Búsqueda falló (intento ${attempt}):`, err.message);
-                    if (attempt === 3) throw err;
-                    await new Promise(r => setTimeout(r, 1000 * attempt));
-                }
-            }
+            let result = await this.searchAcrossNodes(query, { requester: author, engine });
+
             if (!result || !result.tracks.length) return loadingMsg.edit('❌ No se encontraron resultados.');
 
             const tracks = result.tracks.slice(0, 7);
@@ -949,15 +1179,47 @@ class MusicSystem {
 
             if (interaction.user.id !== userId) return interaction.followUp({ content: '❌ Este menú no es tuyo.', ephemeral: true });
 
+            if (customId.startsWith('mlys_')) {
+                const key = `${userId}_${guildId}`;
+                const searchSession = this.lyricsSearchSessions.get(key);
+                if (!searchSession) return interaction.editReply({ content: '❌ Sesión expirada. Vuelve a usar `>m lyrics`.', embeds: [], components: [] });
+
+                if (customId.startsWith('mlys_cancel_')) {
+                    this.lyricsSearchSessions.delete(key);
+                    return interaction.editReply({ content: '❌ Búsqueda cancelada.', embeds: [], components: [] });
+                }
+
+                const song = searchSession.results[parseInt(parts[1])];
+                if (!song) return;
+
+                const lyricsSession = this.createLyricsSession(song, searchSession);
+                if (!lyricsSession) return interaction.followUp({ content: '❌ Esa letra está vacía.', ephemeral: true });
+
+                searchSession.timestamp = Date.now();
+                if (lyricsSession.chunks.length > 1) this.lyricsPages.set(key, lyricsSession);
+                else this.lyricsPages.delete(key);
+                return interaction.editReply(this.buildLyricsPayload(lyricsSession, 1));
+            }
+
             if (customId.startsWith('mly_')) {
-                const sessionKey = `${userId}_${guildId}`; // aquí guildId es en realidad el ID del mensaje
-                const session = this.lyricsPages.get(sessionKey);
-                if (!session) return interaction.editReply({ components: [] }); // sesión expirada: quita los botones
+                const sessionKey = `${userId}_${guildId}`;
 
                 if (customId.startsWith('mly_close_')) {
                     this.lyricsPages.delete(sessionKey);
+                    this.lyricsSearchSessions.delete(sessionKey);
                     return interaction.editReply({ content: '❌ Letra cerrada.', embeds: [], components: [] });
                 }
+
+                if (customId.startsWith('mly_back_')) {
+                    this.lyricsPages.delete(sessionKey);
+                    const searchSession = this.lyricsSearchSessions.get(sessionKey);
+                    if (!searchSession) return interaction.editReply({ content: '❌ Sesión expirada. Vuelve a usar `>m lyrics`.', embeds: [], components: [] });
+                    searchSession.timestamp = Date.now();
+                    return interaction.editReply(this.buildLyricsResultsPayload(searchSession));
+                }
+
+                const session = this.lyricsPages.get(sessionKey);
+                if (!session) return interaction.editReply({ components: [] }); // sesión expirada: quita los botones
 
                 let newPage = session.page;
                 if (customId.startsWith('mly_prev_')) newPage--;
@@ -1044,19 +1306,15 @@ class MusicSystem {
                     }
 
                     this.clearPlayerTimeout(guildId);
-                    const playNode = this.getBestNode();
-                    const found = await this.searchWithTimeout(
-                        `${selected.title} ${selected.author || ''}`.trim(),
-                        { requester: session.author, ...(playNode ? { nodeName: playNode } : {}) }
-                    ).catch(() => null);
-                    if (!found || !found.tracks.length) {
+                    const mirror = await this.mirrorFromSpotify(selected, session.author);
+                    if (!mirror) {
                         return interaction.editReply({ content: '❌ No encontré esa canción para reproducir.', embeds: [], components: [] });
                     }
-                    player.queue.add(found.tracks[0]);
+                    player.queue.add(mirror);
                     if (!player.playing && !player.paused) await player.play().catch(() => {});
 
                     this.spotifySearchSessions.delete(`${userId}_${guildId}`);
-                    return interaction.editReply({ content: '', embeds: [new EmbedBuilder().setTitle('✅ Canción Agregada').setDescription(`**${selected.title}**`).setColor('#1DB954')], components: [] });
+                    return interaction.editReply({ content: '', embeds: [new EmbedBuilder().setTitle('✅ Canción Agregada').setDescription(`**${mirror.title}**\nDuración: ${this.formatTime(mirror.length)}`).setThumbnail(mirror.thumbnail || null).setColor('#1DB954')], components: [] });
                 }
 
                 const index = parseInt(parts[1]);
@@ -1141,7 +1399,7 @@ class MusicSystem {
         const player = this.kazagumo.getPlayer(guild.id);
         if (!player) return message.reply('❌ No hay música reproduciéndose.');
         if (!member.voice.channel) return message.reply('❌ Debes estar en un canal de voz.');
-        await player.destroy();
+        await this.forceDestroyPlayer(guild.id);
         this.clearPlayerTimeout(guild.id);
         await message.reply({ embeds: [new EmbedBuilder().setTitle('⏹️ Música Detenida').setDescription('El bot se ha desconectado.').setColor('#FF0000')] });
     }
@@ -1158,13 +1416,13 @@ class MusicSystem {
         if (currentTrack.requester?.id === member.id || member.permissions.has('MoveMembers')) {
             const extra = Math.min(amount - 1, player.queue.size);
             for (let i = 0; i < extra; i++) player.queue.splice(0, 1);
-            player.skip();
+            if (!(await this.skipPlayer(player))) return message.reply('❌ No pude saltar la canción: el nodo no responde. Prueba `>m changenode`.');
             return message.reply({ embeds: [new EmbedBuilder().setTitle('⏭️ Saltada').setDescription(`Se saltaron ${extra + 1} canciones.`).setColor('#FFA500')] });
         }
 
         const membersInVC = member.voice.channel.members.filter(m => !m.user.bot).size;
         if (membersInVC <= 2) {
-            player.skip();
+            if (!(await this.skipPlayer(player))) return message.reply('❌ No pude saltar la canción: el nodo no responde. Prueba `>m changenode`.');
             return message.reply({ embeds: [new EmbedBuilder().setTitle('⏭️ Saltada').setDescription('Saltada automáticamente (pocos oyentes).').setColor('#FFA500')] });
         }
 
@@ -1179,7 +1437,7 @@ class MusicSystem {
 
         if (voteData.voters.size >= Math.ceil(membersInVC / 2)) {
             this.skipVotes.delete(guild.id);
-            player.skip();
+            if (!(await this.skipPlayer(player))) return message.reply('❌ No pude saltar la canción: el nodo no responde. Prueba `>m changenode`.');
             return message.reply({ embeds: [new EmbedBuilder().setTitle('⏭️ Saltada').setDescription('Saltada por votación.').setColor('#FFA500')] });
         }
 
@@ -1190,7 +1448,7 @@ class MusicSystem {
         const player = this.kazagumo.getPlayer(guild.id);
         if (!player || player.paused) return message.reply('❌ No hay música o ya está pausada.');
         if (!member.voice.channel) return message.reply('❌ Debes estar en un canal de voz.');
-        player.pause(true);
+        await player.pause(true);
         await message.reply({ embeds: [new EmbedBuilder().setTitle('⏸️ Pausada').setColor('#FFA500')] });
     }
 
@@ -1198,7 +1456,7 @@ class MusicSystem {
         const player = this.kazagumo.getPlayer(guild.id);
         if (!player || !player.paused) return message.reply('❌ No hay música pausada.');
         if (!member.voice.channel) return message.reply('❌ Debes estar en un canal de voz.');
-        player.pause(false);
+        await player.pause(false);
         await message.reply({ embeds: [new EmbedBuilder().setTitle('▶️ Reanudada').setColor('#00FF00')] });
     }
 
@@ -1482,7 +1740,9 @@ class MusicSystem {
         if (!member.voice.channel) return message.reply('❌ Debes estar en un canal de voz.');
         const volume = parseInt(args[2]);
         if (isNaN(volume) || volume < 1 || volume > 100) return message.reply('❌ El volumen debe ser entre 1 y 100.');
-        player.setVolume(volume);
+        const t0 = Date.now();
+        await player.setVolume(volume);
+        console.log(`[Volume] setVolume(${volume}) respondió en ${Date.now() - t0}ms (nodo ${player.shoukaku?.node?.name})`);
         await message.reply({ embeds: [new EmbedBuilder().setTitle('🔊 Volumen').setDescription(`Volumen a **${volume}%**`).setColor('#0099FF')] });
     }
 
@@ -1542,7 +1802,7 @@ class MusicSystem {
         else target = parseInt(input) * 1000;
         if (isNaN(target)) return message.reply('❌ Tiempo inválido. Ejemplo: `1:30` o `+30`.');
         if (target < 0 || target > player.queue.current.length) return message.reply('❌ Tiempo fuera de los límites.');
-        player.seek(target);
+        await player.seek(target);
         await message.reply({ embeds: [new EmbedBuilder().setTitle('⏩ Adelantado').setDescription(`Posición: **${this.formatTime(target)}**`).setColor('#0099FF')] });
     }
 
@@ -1586,91 +1846,149 @@ class MusicSystem {
                 iconURL: session.requesterAvatar
             });
 
-        if (total <= 1) return { content: '', embeds: [embed], components: [] };
+        const buttons = [
+            new ButtonBuilder().setCustomId(`mly_back_${session.userId}_${session.msgId}`).setLabel('Resultados').setEmoji('🔙').setStyle(ButtonStyle.Secondary)
+        ];
+        if (total > 1) {
+            buttons.push(new ButtonBuilder().setCustomId(`mly_prev_${session.userId}_${session.msgId}`).setEmoji('⏮️').setStyle(ButtonStyle.Secondary).setDisabled(page <= 1));
+        }
+        buttons.push(new ButtonBuilder().setCustomId(`mly_close_${session.userId}_${session.msgId}`).setEmoji('❌').setStyle(ButtonStyle.Danger));
+        if (total > 1) {
+            buttons.push(new ButtonBuilder().setCustomId(`mly_next_${session.userId}_${session.msgId}`).setEmoji('⏭️').setStyle(ButtonStyle.Secondary).setDisabled(page >= total));
+        }
 
-        const row = new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`mly_prev_${session.userId}_${session.msgId}`).setEmoji('⏮️').setStyle(ButtonStyle.Secondary).setDisabled(page <= 1),
-            new ButtonBuilder().setCustomId(`mly_close_${session.userId}_${session.msgId}`).setEmoji('❌').setStyle(ButtonStyle.Danger),
-            new ButtonBuilder().setCustomId(`mly_next_${session.userId}_${session.msgId}`).setEmoji('⏭️').setStyle(ButtonStyle.Secondary).setDisabled(page >= total),
-        );
-        return { content: '', embeds: [embed], components: [row] };
+        return { content: '', embeds: [embed], components: [new ActionRowBuilder().addComponents(buttons)] };
     }
 
-    async lyricsCommand(message, args) {
-        let query = args.slice(2).join(' ').trim();
-        if (!query) return message.reply('❌ Escribe el nombre de la canción. Ejemplo: `>m lyrics Artista - Canción`');
+    buildLyricsResultsPayload(session) {
+        const list = session.results.map((s, i) => {
+            const extras = [s.artistName || 'Desconocido'];
+            if (s.albumName) extras.push(s.albumName);
+            if (s.duration) extras.push(this.formatTime(s.duration * 1000));
+            return `\`${i + 1}.\` **${s.trackName}**\n└ ${extras.join(' • ')}`;
+        }).join('\n\n');
 
-        const loadingMsg = await message.reply(`🔍 Buscando letra de **${query}**...`);
+        const embed = new EmbedBuilder()
+            .setColor('#9932CC')
+            .setTitle(`🎤 Letras — Resultados para "${session.query}"`.slice(0, 256))
+            .setDescription(list.slice(0, 4000))
+            .setFooter({ text: 'Selecciona una canción para ver su letra' });
 
-        try {
-            const res = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(query)}`, { signal: AbortSignal.timeout(8000) });
-            const results = res.ok ? await res.json() : [];
+        const buttons = session.results.map((_, i) =>
+            new ButtonBuilder().setCustomId(`mlys_${i}_${session.userId}_${session.msgId}`).setLabel(`${i + 1}`).setStyle(ButtonStyle.Primary)
+        );
+        const cancel = new ButtonBuilder().setCustomId(`mlys_cancel_${session.userId}_${session.msgId}`).setLabel('❌ Cancelar').setStyle(ButtonStyle.Danger);
 
-            if (!results || results.length === 0) {
-                return loadingMsg.edit(`❌ No se encontró ninguna canción con: **${query}**.\nIntenta ser más específico: \`>m lyrics Artista - Canción\``);
-            }
+        const row1 = new ActionRowBuilder().addComponents(buttons.slice(0, 4));
+        const row2 = new ActionRowBuilder().addComponents([...buttons.slice(4), cancel]);
+        return { content: '', embeds: [embed], components: [row1, row2] };
+    }
 
-            const queryLower = query.toLowerCase();
-            let mejorCancion = null;
-            let mejorPuntaje = -1;
+    createLyricsSession(song, base) {
+        const lyrics = (song.plainLyrics || song.syncedLyrics || '')
+            .replace(/\r/g, '')
+            .replace(/^\[[a-z]+:.*\]$/gim, '')
+            .replace(/\[\d+:\d+(?:\.\d+)?\]/g, '')
+            .split('\n').map(l => l.trim()).join('\n')
+            .trim();
 
-            for (const song of results) {
-                if (!song.plainLyrics && !song.syncedLyrics) continue;
+        const chunks = this.splitLyrics(lyrics);
+        if (!chunks.length) return null;
 
+        return {
+            userId: base.userId,
+            msgId: base.msgId,
+            chunks,
+            page: 1,
+            title: song.trackName || base.query,
+            artist: song.artistName || 'Desconocido',
+            album: song.albumName || null,
+            duration: song.duration ? this.formatTime(song.duration * 1000) : null,
+            requesterName: base.requesterName,
+            requesterAvatar: base.requesterAvatar,
+            timestamp: Date.now()
+        };
+    }
+
+    async fetchLyricsResults(query) {
+        const res = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(query)}`, { signal: AbortSignal.timeout(8000) });
+        const data = res.ok ? await res.json() : [];
+        const queryLower = query.toLowerCase();
+
+        const scored = (Array.isArray(data) ? data : [])
+            .filter(s => s && (s.plainLyrics || s.syncedLyrics) && String(s.trackName || '').trim())
+            .map(song => {
+                const titulo = String(song.trackName).toLowerCase().trim();
+                const artista = String(song.artistName || '').toLowerCase().trim();
                 let puntaje = 0;
-                const titulo = (song.trackName || '').toLowerCase().trim();
-                const artista = (song.artistName || '').toLowerCase().trim();
-                if (!titulo) continue;
 
                 if (titulo === queryLower || queryLower === `${artista} - ${titulo}`) puntaje += 100;
                 else if (queryLower.includes(titulo) || titulo.includes(queryLower)) puntaje += 50;
                 if (artista && (queryLower.includes(artista) || artista.includes(queryLower))) puntaje += 30;
 
-                const palabrasQuery = queryLower.split(' ').filter(p => p.length > 2);
-                const textoCancion = `${titulo} ${artista}`;
-                for (const palabra of palabrasQuery) {
-                    if (textoCancion.includes(palabra)) puntaje += 10;
+                for (const palabra of queryLower.split(' ').filter(p => p.length > 2)) {
+                    if (`${titulo} ${artista}`.includes(palabra)) puntaje += 10;
                 }
-
                 if (titulo.length < 3 && queryLower !== titulo) puntaje -= 50;
 
-                if (puntaje > mejorPuntaje) {
-                    mejorPuntaje = puntaje;
-                    mejorCancion = song;
-                }
+                return { song, puntaje };
+            })
+            .sort((a, b) => b.puntaje - a.puntaje);
+
+        const seen = new Set();
+        const unique = [];
+        for (const { song } of scored) {
+            const key = `${song.trackName}|${song.artistName}`.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            unique.push(song);
+        }
+        return unique.slice(0, 7);
+    }
+
+    async lyricsCommand(message, args) {
+        let query = args.slice(2).join(' ').trim();
+
+        if (!query) {
+            const current = this.kazagumo.getPlayer(message.guild.id)?.queue.current;
+            if (current) {
+                query = String(current.title || '')
+                    .replace(/\([^)]*\)|\[[^\]]*\]/g, '')
+                    .replace(/\b(official|video|audio|lyrics|letra|hd|4k)\b/gi, '')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+            }
+        }
+        if (!query) return message.reply('❌ Escribe el nombre de la canción. Ejemplo: `>m lyrics Artista - Canción`');
+
+        const loadingMsg = await message.reply(`🔍 Buscando letras de **${query}**...`);
+
+        try {
+            const results = await this.fetchLyricsResults(query);
+            if (!results.length) {
+                return loadingMsg.edit(`❌ No se encontró ninguna letra con: **${query}**.\nIntenta ser más específico: \`>m lyrics Artista - Canción\``);
             }
 
-            if (!mejorCancion || mejorPuntaje < 10) {
-                return loadingMsg.edit(`❌ No pude encontrar una coincidencia exacta para **${query}**.\nIntenta con: \`>m lyrics ${query} - Artista\``);
-            }
-
-            // 🎵 4. Procesar la letra de la mejor canción encontrada
-            const lyrics = (mejorCancion.plainLyrics || mejorCancion.syncedLyrics)
-                .replace(/\r/g, '')
-                .replace(/\[\d+:\d+(?:\.\d+)?\]/g, '')
-                .split('\n').map(l => l.trim()).join('\n')
-                .trim();
-
-            const chunks = this.splitLyrics(lyrics);
-            if (!chunks.length) return loadingMsg.edit('❌ La letra está vacía.');
-
-            const session = {
+            const base = {
                 userId: message.author.id,
                 msgId: loadingMsg.id,
-                chunks,
-                page: 1,
-                title: mejorCancion.trackName || query,
-                artist: mejorCancion.artistName || 'Desconocido',
-                album: mejorCancion.albumName || null,
-                duration: mejorCancion.duration ? this.formatTime(mejorCancion.duration * 1000) : null,
+                query,
+                results,
                 requesterName: message.member?.displayName || message.author.username,
                 requesterAvatar: message.author.displayAvatarURL(),
                 timestamp: Date.now()
             };
+            const key = `${base.userId}_${base.msgId}`;
+            this.lyricsSearchSessions.set(key, base);
 
-            if (chunks.length > 1) this.lyricsPages.set(`${session.userId}_${session.msgId}`, session);
-            return loadingMsg.edit(this.buildLyricsPayload(session, 1));
-            
+            if (results.length === 1) {
+                const only = this.createLyricsSession(results[0], base);
+                if (!only) return loadingMsg.edit('❌ La letra está vacía.');
+                if (only.chunks.length > 1) this.lyricsPages.set(key, only);
+                return loadingMsg.edit(this.buildLyricsPayload(only, 1));
+            }
+
+            return loadingMsg.edit(this.buildLyricsResultsPayload(base));
         } catch (e) {
             console.error('Error en lyricsCommand:', e);
             await loadingMsg.edit('❌ Error buscando la letra.').catch(() => {});
