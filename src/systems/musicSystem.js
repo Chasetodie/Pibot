@@ -1025,9 +1025,9 @@ class MusicSystem {
             let result;
             const spotifyLink = this.parseSpotifyUrl(query);
             if (spotifyLink) {
-                if (spotifyLink.type !== 'track') {
+/*                if (spotifyLink.type !== 'track') {
                     return loadingMsg.edit('❌ Por ahora solo puedo reproducir enlaces de **canciones** de Spotify (no álbumes ni playlists).');
-                }
+                }*/
                 let spTrack;
                 try {
                     spTrack = await this.resolveSpotifyTrack(query, author);
