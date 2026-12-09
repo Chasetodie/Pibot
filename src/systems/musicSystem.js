@@ -19,6 +19,8 @@ class MusicSystem {
         this.lyricsSearchSessions = new Map();
         this.failedNodesSince = new Map();
         this.nodePenalty = new Map();
+        this.lastAnnounced = new Map();
+        this.verifyToken = new Map();
 
         this.initialize();
 
@@ -236,20 +238,11 @@ class MusicSystem {
                 return;
             }
 
-            console.log(`🎵 Reproduciendo "${track.title}" en ${player.guild?.name || player.guildId}`);
-            
-            const embed = new EmbedBuilder()
-                .setTitle('🎵 Reproduciendo Ahora')
-                .setDescription(`**${track.title}**\nDuración: ${this.formatTime(track.length)}`)
-                .setThumbnail(track.thumbnail || null)
-                .setColor('#00FF00')
-                .setTimestamp();
-
-            if (player.textId) {
-                const channel = this.client.channels.cache.get(player.textId);
-                if (channel) channel.send({ embeds: [embed] }).catch(() => {});
-            }
+            console.log(`🎵 Reproduciendo "${track.title}" en ${player.guild?.name || player.guildId} (verificando audio...)`);
+            this.announceWhenPlaying(player, track);
         });
+
+        this.kazagumo.on('playerEnd', (player) => this.lastAnnounced.delete(player.guildId));
 
         this.kazagumo.on('playerEmpty', (player) => {
             if (this.failingOver && this.failingOver.has(player.guildId)) {
@@ -442,7 +435,7 @@ class MusicSystem {
             console.warn(`[Failover] "${track.title}" falló en ${currentNode}: ${data?.exception?.message || 'error desconocido'}`);
 
             const channel = this.client.channels.cache.get(player.textId);
-            const nextNode = state.tried.size >= 3 ? undefined : this.getPlayableNodes().find(n => !state.tried.has(n));
+            const nextNode = state.tried.size >= 3 ? undefined : this.getPlayableNodes(undefined, currentNode).find(n => !state.tried.has(n))
 
             if (!nextNode) {
                 this.failover.delete(guildId);
@@ -465,6 +458,7 @@ class MusicSystem {
             try {
                 if (channel) channel.send(`⚠️ Falló en \`${currentNode}\`, reintentando en \`${nextNode}\`...`).catch(() => {});
                 await this.forceDestroyPlayer(guildId);
+                await this.voiceSettle();
 
                 const newPlayer = await this.kazagumo.createPlayer({
                     guildId,
@@ -548,6 +542,76 @@ class MusicSystem {
         }
     }
 
+    async voiceSettle(ms = 1200) {
+        await new Promise(r => setTimeout(r, ms));
+    }
+
+    async verifyPlayback(player, { timeoutMs = 20000, intervalMs = 1000 } = {}) {
+        const guildId = player.guildId;
+        const track = player.queue.current;
+        const deadline = Date.now() + timeoutMs;
+        let firstPos = null;
+        let last = null;
+
+        while (Date.now() < deadline) {
+            await new Promise(r => setTimeout(r, intervalMs));
+            if (this.kazagumo.getPlayer(guildId) !== player || player.queue.current !== track) return { ok: false, reason: 'cancelled' };
+            if (player.paused) return { ok: true, reason: 'paused' };
+
+            try {
+                const info = await player.shoukaku.node.rest.getPlayer(guildId);
+                const st = info?.state;
+                if (st) {
+                    last = st;
+                    if (firstPos === null) firstPos = st.position;
+                    if (st.connected && st.position - firstPos >= 700) return { ok: true, reason: 'playing', state: st };
+                }
+            } catch (e) {
+                last = { error: e?.message || String(e) };
+            }
+        }
+        return { ok: false, reason: 'timeout', state: last };
+    }
+
+    async announceWhenPlaying(player, track) {
+        const guildId = player.guildId;
+        const token = Symbol('verify');
+        this.verifyToken.set(guildId, token);
+
+        const result = await this.verifyPlayback(player);
+        if (this.verifyToken.get(guildId) !== token) return; // llegó otra canción mientras verificaba
+        this.verifyToken.delete(guildId);
+        if (result.reason === 'cancelled') return;
+
+        if (!result.ok) {
+            const nodeName = player.shoukaku?.node?.name;
+            const st = result.state || {};
+            console.warn(`[Verify] "${track.title}" no suena en ${nodeName}: connected=${st.connected} ping=${st.ping} pos=${st.position} error=${st.error || '-'}`);
+            if (this.failingOver.has(guildId)) return;
+            if (nodeName) this.penalizeNode(nodeName);
+            this.kazagumo.emit('playerException', player, {
+                exception: { message: st.connected === false ? 'Sin conexión de voz con el nodo' : 'La canción no empezó a sonar' }
+            });
+            return;
+        }
+
+        const key = `${track.identifier}|${track.title}`;
+        if (this.lastAnnounced.get(guildId) === key) return; // misma canción movida de nodo: no repetir el aviso
+        this.lastAnnounced.set(guildId, key);
+
+        const embed = new EmbedBuilder()
+            .setTitle('🎵 Reproduciendo Ahora')
+            .setDescription(`**${track.title}**\nDuración: ${this.formatTime(track.length)}`)
+            .setThumbnail(track.thumbnail || null)
+            .setColor('#00FF00')
+            .setTimestamp();
+
+        if (player.textId) {
+            const channel = this.client.channels.cache.get(player.textId);
+            if (channel) channel.send({ embeds: [embed] }).catch(() => {});
+        }
+    }
+
     startStallDetector() {
         this.stallInfo = new Map();
         setInterval(() => {
@@ -556,25 +620,38 @@ class MusicSystem {
             for (const player of this.kazagumo.players.values()) {
                 const guildId = player.guildId;
                 const current = player.queue.current;
-                if (!current || player.paused || this.failingOver.has(guildId)) {
+                if (!current || player.paused || this.failingOver.has(guildId) || this.verifyToken.has(guildId)) {
                     this.stallInfo.delete(guildId);
                     continue;
                 }
 
                 const key = `${current.identifier}|${current.title}`;
                 const pos = player.position || 0;
-                const info = this.stallInfo.get(guildId);
-                if (!info || info.key !== key || info.pos !== pos) {
-                    this.stallInfo.set(guildId, { key, pos, since: now });
-                    continue;
+                let info = this.stallInfo.get(guildId);
+                if (!info || info.key !== key) {
+                    info = { key, pos, since: now, noVoiceSince: null };
+                    this.stallInfo.set(guildId, info);
+                }
+                if (pos !== info.pos) {
+                    info.pos = pos;
+                    info.since = now;
+                }
+                if (player.shoukaku?.ping === -1) {
+                    if (!info.noVoiceSince) info.noVoiceSince = now;
+                } else {
+                    info.noVoiceSince = null;
                 }
 
-                if (now - info.since >= 25000) {
+                const stalled = now - info.since >= 25000;
+                const silent = info.noVoiceSince && now - info.noVoiceSince >= 15000;
+                if (stalled || silent) {
                     const nodeName = player.shoukaku?.node?.name;
-                    console.warn(`[Stall] "${current.title}" sin avance hace ${Math.round((now - info.since) / 1000)}s en ${nodeName} (pos ${pos}ms). Moviendo a otro nodo...`);
+                    console.warn(`[Stall] "${current.title}" ${silent ? 'sin conexión de voz' : 'sin avance'} en ${nodeName} (pos ${pos}ms). Moviendo a otro nodo...`);
                     this.stallInfo.delete(guildId);
                     if (nodeName) this.penalizeNode(nodeName);
-                    this.kazagumo.emit('playerException', player, { exception: { message: 'La canción no avanza (el nodo no responde)' } });
+                    this.kazagumo.emit('playerException', player, {
+                        exception: { message: silent ? 'Sin conexión de voz con el nodo' : 'La canción no avanza (el nodo no responde)' }
+                    });
                 }
             }
         }, 5000);
@@ -614,7 +691,7 @@ class MusicSystem {
         }
 
         const oldNode = player.shoukaku?.node?.name;
-        const targetNode = this.getPlayableNodes(oldNode)[0];
+        const targetNode = this.getPlayableNodes(oldNode, oldNode)[0];
         if (!targetNode) return null;
 
         this.failingOver.add(guildId);
@@ -633,6 +710,7 @@ class MusicSystem {
         try {
             console.log(`[Music] Moviendo player ${oldNode} -> ${targetNode} (nodo caído)`);
             await this.forceDestroyPlayer(guildId);
+            await this.voiceSettle();
 
             const newPlayer = await this.kazagumo.createPlayer({
                 guildId,
@@ -791,10 +869,15 @@ class MusicSystem {
         throw lastError || new Error('Sin resultados');
     }
 
-    getPlayableNodes(excludeName) {
+    getPlayableNodes(excludeName, afterName) {
+        const all = [...this.kazagumo.shoukaku.nodes.keys()];
+        const idx = afterName ? all.indexOf(afterName) : -1;
+        const ordered = idx >= 0 ? [...all.slice(idx + 1), ...all.slice(0, idx + 1)] : all;
+
         const healthy = [];
         const penalized = [];
-        for (const [name, node] of this.kazagumo.shoukaku.nodes) {
+        for (const name of ordered) {
+            const node = this.kazagumo.shoukaku.nodes.get(name);
             if (name === this.metadataNode || name === excludeName) continue;
             const isConnected = node.state === 1 || node.state === 'CONNECTED';
             if (!isConnected || this.failedNodes.has(name)) continue;
@@ -829,7 +912,7 @@ class MusicSystem {
         if (!member.voice.channel) return message.reply('❌ Debes estar en un canal de voz.');
 
         const oldNode = player.shoukaku?.node?.name;
-        const candidates = this.getPlayableNodes(forceDifferent ? oldNode : undefined).slice(0, 3);
+        const candidates = this.getPlayableNodes(forceDifferent ? oldNode : undefined, forceDifferent ? oldNode : undefined).slice(0, 3);
         if (!candidates.length) {
             return message.reply(forceDifferent ? '❌ No hay otro nodo disponible ahora mismo.' : '❌ No hay nodos disponibles ahora mismo.');
         }
@@ -870,6 +953,7 @@ class MusicSystem {
 
         try {
             await this.forceDestroyPlayer(guild.id);
+            await this.voiceSettle();
 
             for (const nodeName of candidates) {
                 try {
@@ -884,7 +968,12 @@ class MusicSystem {
 
                     const waiter = this.waitForPlayback(guild.id);
                     await newPlayer.play(current, { replaceCurrent: true, position: saved.position, paused: saved.paused });
-                    const started = await waiter;
+                    let started = await waiter;
+                    if (started) {
+                        const check = await this.verifyPlayback(newPlayer, { timeoutMs: 10000 });
+                        started = check.ok;
+                        if (!started) console.warn(`[Music] ${nodeName} inició la canción pero no hay audio (connected=${check.state?.connected} ping=${check.state?.ping}).`);
+                    }
 
                     if (queue.length) newPlayer.queue.add(queue);
 
@@ -897,6 +986,7 @@ class MusicSystem {
                     this.reportNodeError(nodeName, err);
                 }
                 await this.kazagumo.getPlayer(guild.id)?.destroy().catch(() => {});
+                await this.voiceSettle();
             }
 
             const restored = await buildPlayer(candidates[0]);
@@ -1179,30 +1269,29 @@ class MusicSystem {
 
             if (interaction.user.id !== userId) return interaction.followUp({ content: '❌ Este menú no es tuyo.', ephemeral: true });
 
-            if (customId.startsWith('mlys_')) {
-                const key = `${userId}_${guildId}`;
-                const searchSession = this.lyricsSearchSessions.get(key);
-                if (!searchSession) return interaction.editReply({ content: '❌ Sesión expirada. Vuelve a usar `>m lyrics`.', embeds: [], components: [] });
-
-                if (customId.startsWith('mlys_cancel_')) {
-                    this.lyricsSearchSessions.delete(key);
-                    return interaction.editReply({ content: '❌ Búsqueda cancelada.', embeds: [], components: [] });
-                }
-
-                const song = searchSession.results[parseInt(parts[1])];
-                if (!song) return;
-
-                const lyricsSession = this.createLyricsSession(song, searchSession);
-                if (!lyricsSession) return interaction.followUp({ content: '❌ Esa letra está vacía.', ephemeral: true });
-
-                searchSession.timestamp = Date.now();
-                if (lyricsSession.chunks.length > 1) this.lyricsPages.set(key, lyricsSession);
-                else this.lyricsPages.delete(key);
-                return interaction.editReply(this.buildLyricsPayload(lyricsSession, 1));
-            }
-
             if (customId.startsWith('mly_')) {
                 const sessionKey = `${userId}_${guildId}`;
+
+                if (customId.startsWith('mly_sel_') || customId.startsWith('mly_cancel_')) {
+                    const searchSession = this.lyricsSearchSessions.get(sessionKey);
+                    if (!searchSession) return interaction.editReply({ content: '❌ Sesión expirada. Vuelve a usar `>m lyrics`.', embeds: [], components: [] });
+
+                    if (customId.startsWith('mly_cancel_')) {
+                        this.lyricsSearchSessions.delete(sessionKey);
+                        return interaction.editReply({ content: '❌ Búsqueda cancelada.', embeds: [], components: [] });
+                    }
+
+                    const song = searchSession.results[parseInt(parts[4])];
+                    if (!song) return;
+
+                    const lyricsSession = this.createLyricsSession(song, searchSession);
+                    if (!lyricsSession) return interaction.followUp({ content: '❌ Esa letra está vacía.', ephemeral: true });
+
+                    searchSession.timestamp = Date.now();
+                    if (lyricsSession.chunks.length > 1) this.lyricsPages.set(sessionKey, lyricsSession);
+                    else this.lyricsPages.delete(sessionKey);
+                    return interaction.editReply(this.buildLyricsPayload(lyricsSession, 1));
+                }
 
                 if (customId.startsWith('mly_close_')) {
                     this.lyricsPages.delete(sessionKey);
@@ -1875,9 +1964,9 @@ class MusicSystem {
             .setFooter({ text: 'Selecciona una canción para ver su letra' });
 
         const buttons = session.results.map((_, i) =>
-            new ButtonBuilder().setCustomId(`mlys_${i}_${session.userId}_${session.msgId}`).setLabel(`${i + 1}`).setStyle(ButtonStyle.Primary)
+            new ButtonBuilder().setCustomId(`mly_sel_${session.userId}_${session.msgId}_${i}`).setLabel(`${i + 1}`).setStyle(ButtonStyle.Primary)
         );
-        const cancel = new ButtonBuilder().setCustomId(`mlys_cancel_${session.userId}_${session.msgId}`).setLabel('❌ Cancelar').setStyle(ButtonStyle.Danger);
+        const cancel = new ButtonBuilder().setCustomId(`mly_cancel_${session.userId}_${session.msgId}`).setLabel('❌ Cancelar').setStyle(ButtonStyle.Danger);
 
         const row1 = new ActionRowBuilder().addComponents(buttons.slice(0, 4));
         const row2 = new ActionRowBuilder().addComponents([...buttons.slice(4), cancel]);

@@ -1943,7 +1943,8 @@ client.on('interactionCreate', async (interaction) => {
             interaction.customId?.startsWith('mspplay_') ||
             interaction.customId?.startsWith('mspback_') ||
             interaction.customId?.startsWith('mq_') ||
-            interaction.customId?.startsWith('mly_')
+            interaction.customId?.startsWith('mly_') ||
+            interaction.customId?.startsWith('mlys_')
         ) {
             client.musicSystem.handleSearchInteraction(interaction).catch(e => {
                 console.error('handleSearchInteraction error:', e.message);
@@ -2586,7 +2587,6 @@ client.on('messageCreate', async (message) => {
     if (CONFIG.EMERGENCY_MODE) {
         console.log('🚨 Modo emergencia - ignorando mensaje normal');
         
-        // Solo procesar comandos administrativos
         if (message.content.startsWith('>emergency') && message.author.id === '488110147265232898') {
             if (message.content.includes('reset')) {
                 CONFIG.EMERGENCY_MODE = false;
